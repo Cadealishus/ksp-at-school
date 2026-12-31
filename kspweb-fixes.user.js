@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.5.0
+// @version      0.5.1
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
 // @run-at       document-start
@@ -902,6 +902,10 @@
         f.write = true;
         parts++;
         if (f.mod) own++;
+        // BDArmory's plugin gives its parts a tab of their own. Without it they
+        // would be in no tab. Parts that name no tab are hidden on purpose.
+        const tab = n.vals.find(([k]) => k === "category");
+        if (tab && /^none$/i.test(tab[1]) && MM.value(n, "bdacategory")) tab[1] = "Payload";
         return true;
       });
       if (f.mod || f.nodes.some((n) => n.patched && n.name !== "PART")) f.write = true;

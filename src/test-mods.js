@@ -51,13 +51,14 @@ const fs = require("fs"), assert = require("assert"), path = require("path");
 
   // Every model a part uses must exist, and every texture its model names.
   const all = api.filesIn("/ksp/GameData/"), ids = new Map(all.map((f) => [f.path.slice(14).replace(/\.[^./]+$/, "").toLowerCase(), f]));
-  let parts = 0, models = 0; const lost = new Set(), noTexture = new Set();
+  let parts = 0, models = 0, hiddenParts = 0; const lost = new Set(), noTexture = new Set();
   for (const f of all) {
     if (!/\.cfg$/i.test(f.path) || /Localization/.test(f.path)) continue;
     for (const n of api.MM.parse(new TextDecoder().decode(api.contentOf(f.node))).nodes) {
       if (before.get(f.path) !== f.node.usedBytes) assert(!/^[@+$%!|]/.test(n.name), "patch left in " + f.path);
       if (n.name !== "PART") continue;
       parts++;
+      if (/^none$/i.test(api.MM.value(n, "category") || "")) { hiddenParts++; assert(!api.MM.value(n, "bdacategory"), "in no tab: " + api.MM.value(n, "name")); }
       for (const m of n.nodes.filter((c) => c.name === "MODEL")) {
         models++;
         const id = (api.MM.value(m, "model") || "").toLowerCase(), hit = ids.get(id);
@@ -70,7 +71,7 @@ const fs = require("fs"), assert = require("assert"), path = require("path");
       }
     }
   }
-  console.log("parts", parts, "| models used", models, "| models missing", [...lost], "| textures missing", [...noTexture].slice(0, 12));
+  console.log("parts", parts, "| in no tab on purpose", hiddenParts, "| models used", models, "| models missing", [...lost], "| textures missing", [...noTexture].slice(0, 12));
   const now = new Map(all.map((f) => [f.path, f.node.usedBytes])), gone = [...before.keys()].filter((p) => !now.has(p));
   console.log("stock files dropped", gone.length, "| total MB before", Math.round([...before.values()].reduce((a, b) => a + b) / 1e6), "after", Math.round([...now.values()].reduce((a, b) => a + b) / 1e6));
 

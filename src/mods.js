@@ -274,6 +274,10 @@
         f.write = true;
         parts++;
         if (f.mod) own++;
+        // BDArmory's plugin gives its parts a tab of their own. Without it they
+        // would be in no tab. Parts that name no tab are hidden on purpose.
+        const tab = n.vals.find(([k]) => k === "category");
+        if (tab && /^none$/i.test(tab[1]) && MM.value(n, "bdacategory")) tab[1] = "Payload";
         return true;
       });
       if (f.mod || f.nodes.some((n) => n.patched && n.name !== "PART")) f.write = true;
