@@ -40,6 +40,7 @@ a { color: inherit; text-underline-offset: .18em; text-decoration-thickness: 2px
 .button { display: inline-block; background: var(--paint); color: var(--on-paint); font-weight: 600; font-size: 1.1875rem; line-height: 1.2; padding: .95rem 1.5rem; border-radius: 4px; text-decoration: none; }
 .button:hover { background: #f2c233; }
 .button:active { transform: translateY(1px); }
+.shot { margin: 0 0 1.5rem; } .shot img { display: block; width: 100%; height: auto; border-radius: 4px; }
 .small { font-size: .9375rem !important; color: var(--soft); }
 
 .compare { position: relative; margin: 0; overflow: hidden; border-radius: 4px; background: var(--slab); --cut: 50%; }
@@ -77,9 +78,9 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
   <header class="top">
     <h1>KSP in your browser, minus the bugs</h1>
     <div class="get">
-      <p>One small script for the <a href="https://ksp.ishotupa.school/ksp/">browser port of Kerbal Space Program</a>. The VAB gets its walls back, fuel stops doubling, and air slows you down again.</p>
+      <p>One small script for the <a href="https://ksp.ishotupa.school/ksp/">browser port of Kerbal Space Program</a>. The VAB gets its walls back, fuel stops doubling, and air slows you down again. You can also import part mods and push planets around.</p>
       <a class="button" href="https://ksp.ishotupa.school/ksp/" target="_blank" rel="noopener">Play KSP</a>
-      <p class="small">Opens the game on its own site. First time here? <a href="#install">Set up the fixes</a> (version <span id="version">0.4.0</span>).</p>
+      <p class="small">Opens the game on its own site. First time here? <a href="#install">Set up the fixes</a> (version <span id="version">0.5.0</span>).</p>
     </div>
   </header>
 
@@ -103,6 +104,8 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
       <div><dt>F5 and other keys</dt><dd>F5 quicksaves instead of reloading the page. Hold F9 for about a second to load.</dd></div>
       <div><dt>Text boxes</dt><dd>Ctrl+click a text box (Cmd+click on a Mac) to type in it, then press Enter.</dd></div>
       <div><dt>Mod toggles</dt><dd>Mods you turn off in the launcher stay off. kOS always stays on, because the main menu breaks without it.</dd></div>
+      <div><dt>Clouds</dt><dd>Turn on EVE in the launcher and Kerbin has clouds in the sky. They don’t show up properly from space yet.</dd></div>
+      <div><dt>Broken models with lots of parts</dt><dd>Once the game used more than 2 GB of memory, new models and textures could come out broken or missing. Now they load.</dd></div>
       <div><dt>Closing the tab by accident</dt><dd>The browser asks first while the game is running.</dd></div>
     </dl>
   </section>
@@ -117,6 +120,27 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
       <input type="range" min="0" max="100" value="50" aria-label="Slide to compare the sea without and with the script">
     </figure>
     <p class="cap">Those bumps on the left are the bottom of the ocean.</p>
+  </section>
+
+  <section>
+    <h2>Import part mods</h2>
+    <figure class="shot"><img src="img/mods.jpg" width="1010" height="500" loading="lazy" alt="An Ariane 5 rocket with a gold fairing in the game’s editor, built from ReStock parts.">
+    <figcaption>An Ariane 5 with ReStock’s parts, imported from the same zip you would use on a desktop.</figcaption></figure>
+    <ol>
+      <li>Download a part mod’s zip from its own page, for example <a href="https://spacedock.info/mod/1682/">Stockalike Station Parts</a> or <a href="https://github.com/PorktoberRevolution/ReStocked/releases">ReStock</a>.</li>
+      <li>In the launcher, press <strong>My mods</strong>, then <strong>Import ZIP</strong>.</li>
+      <li>Press Play. If the game runs out of memory, pick quarter size textures for the mod.</li>
+    </ol>
+    <p>Models, textures and settings work. Plugin code (the .dll files) can’t run in this port, so BDArmory’s guns are only for looks. The window tells you what a mod loses. The zip stays in your browser.</p>
+    <p>For a dark interface, tick <strong>ztheme</strong> in the launcher. It comes with the port.</p>
+  </section>
+
+  <section>
+    <h2>Push a planet</h2>
+    <figure class="shot"><img src="img/crash.jpg" width="1010" height="500" loading="lazy" alt="The Mun breaking into pieces against Kerbin, with a fireball and a shock wave.">
+    <figcaption>The Mun, meeting Kerbin.</figcaption></figure>
+    <p>Land on a planet or moon, press <strong>F8</strong>, point an engine at the ground and fire. The whole world moves. If a moon hits something, it breaks apart.</p>
+    <p>Reloading the page puts every planet back. Based on <a href="https://github.com/Clayell/CelestialBodyMover">Celestial Body Mover</a> by Clayel.</p>
   </section>
 
   <section id="install">

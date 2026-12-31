@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.4.0
-// @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles.
+// @version      0.5.0
+// @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
 // @run-at       document-start
 // @inject-into  page
@@ -21,7 +21,7 @@
   };
 
   // A short note on the page, so you can tell whether the fixes are on.
-  function note(text) {
+  function note(text, seconds = 6) {
     const show = () => {
       const old = document.getElementById("kspwebFixesNote");
       if (old) old.remove();
@@ -33,7 +33,7 @@
         "max-width:90vw;padding:12px 18px;border-radius:4px;background:#e3b11c;color:#202326;" +
         "font:600 16px/1.35 system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.4);pointer-events:none";
       document.body.append(el);
-      setTimeout(() => el.remove(), 6000);
+      if (seconds) setTimeout(() => el.remove(), seconds * 1000);
     };
     if (document.body) show();
     else document.addEventListener("DOMContentLoaded", show);
@@ -223,7 +223,7 @@
     if (!/Build\.loader\.js/.test((e.target && e.target.src) || "")) return;
     const create = window.createUnityInstance;
     window.createUnityInstance = (canvasEl, config, onProgress) => {
-      config.preRun = [(m) => { gameModule = m; }].concat(config.preRun || []);
+      config.preRun = [(m) => { gameModule = m; holdForMods(m); }].concat(config.preRun || []);
       return create(canvasEl, config, onProgress);
     };
   }, true);
@@ -283,14 +283,96 @@
     log("drag: corrected", fixed, "part shapes");
   }
 
-  // Unpacking finishes with this message, before the parts are loaded.
+  // ---------------------------------------------------------------------------
+  // Fix 9: EVE is on, but there are no clouds
+  //
+  // Three things stop them. After loading, the port deletes all textures to save
+  // memory, but EVE only reads its cloud textures later. The cloud settings also
+  // name textures that were never shipped, and use a shadow shader that is not in
+  // the build. EVE drops a whole layer for any of these.
+  // ---------------------------------------------------------------------------
+  const CLOUDS = "/ksp/GameData/StockVolumetricClouds/Clouds/";
+  const cloudTextures = [];
+  function keepClouds() {
+    const settings = findFile(CLOUDS + "clouds.cfg");
+    if (!settings) return;
+    for (const { path, node } of filesIn(CLOUDS + "Textures/")) if (/\.ktex$/.test(path)) cloudTextures.push([path, contentOf(node)]);
+    const lost = (v) => /^StockVolumetricClouds\//.test(v) && !findFile(GAMEDATA + v + ".ktex");
+    const prune = (n) => {
+      n.vals = n.vals.filter(([, v]) => !lost(v));
+      n.nodes = n.nodes.filter((c) => c.name !== "shadowMaterial" && !c.vals.some(([k, v]) => k === "value" && lost(v)));
+      n.nodes.forEach(prune);
+    };
+    const doc = MM.parse(text(contentOf(settings)));
+    for (const list of doc.nodes) for (const layer of list.nodes) {
+      if (!layer.nodes.some((c) => c.name === "layer2D")) continue;
+      // The volumetric version does nothing in this build, the flat one works.
+      layer.nodes = layer.nodes.filter((c) => c.name !== "layerRaymarchedVolumeV5");
+      prune(layer);
+    }
+    setContent(settings, new TextEncoder().encode(MM.print(doc)));
+  }
+  function restoreClouds() {
+    for (const [path, bytes] of cloudTextures) addFile(path, bytes);
+    if (cloudTextures.length) log("clouds: kept", cloudTextures.length, "textures for EVE");
+    cloudTextures.length = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fix 10: broken models and textures once the game uses more than 2 GB
+  //
+  // Addresses above 2 GB reach JavaScript as negative numbers. The port corrects
+  // that in most places, but not where it hands memory to WebGL 2, so the browser
+  // refuses the data. Only switched on when the memory gets that big.
+  // ---------------------------------------------------------------------------
+  function fixBigMemory() {
+    const gl = window.WebGL2RenderingContext && WebGL2RenderingContext.prototype;
+    if (!gl) return;
+    const fix = (name, view, index) => {
+      const original = gl[name];
+      if (!original) return;
+      gl[name] = function (...args) {
+        const heap = args[view];
+        if (args[index] < 0 && ArrayBuffer.isView(heap)) {
+          args[view] = heap.subarray(args[index] + 2 ** 32 / heap.BYTES_PER_ELEMENT);
+          args[index] = 0;
+        }
+        return original.apply(this, args);
+      };
+    };
+    // name, position of the memory, position of the address
+    for (const type of ["fv", "iv", "uiv"]) for (const n of [1, 2, 3, 4]) fix("uniform" + n + type, 1, 2);
+    for (const name of ["uniformMatrix2fv", "uniformMatrix3fv", "uniformMatrix4fv", "clearBufferfv", "clearBufferiv", "clearBufferuiv", "getBufferSubData", "bufferSubData"]) fix(name, 2, 3);
+    fix("bufferData", 1, 3);
+    fix("readPixels", 6, 7);
+    fix("texImage2D", 8, 9); fix("texSubImage2D", 8, 9); fix("texImage3D", 9, 10); fix("texSubImage3D", 10, 11);
+    fix("compressedTexImage2D", 6, 7); fix("compressedTexSubImage2D", 7, 8); fix("compressedTexImage3D", 7, 8); fix("compressedTexSubImage3D", 9, 10);
+    log("more than 2 GB of memory in use: fixed how it reaches the graphics card");
+  }
+  const growMemory = WebAssembly.Memory.prototype.grow;
+  WebAssembly.Memory.prototype.grow = function (pages) {
+    const before = growMemory.call(this, pages);
+    if (this.buffer.byteLength > 2 ** 31) { WebAssembly.Memory.prototype.grow = growMemory; attempt("big memory fix", fixBigMemory); }
+    return before;
+  };
+
+  // The game's own messages say how far it is.
+  const attempt = (name, work) => { try { work(); } catch (err) { console.error("[KSPWeb Fixes] " + name + " failed:", err); } };
   const originalLog = console.log;
   console.log = function (...args) {
     originalLog.apply(console, args);
-    if (typeof args[0] === "string" && args[0].includes("[KSPWeb] Virtual filesystem ready")) {
+    const line = typeof args[0] === "string" ? args[0] : "";
+    if (line.includes("[KSPWeb] Virtual filesystem ready")) { // unpacked, parts not loaded yet
+      attempt("drag fix", fixDrag);
+      attempt("cloud fix", keepClouds);
+      attempt("mods", addPrepared);
+    } else if (line.includes("[KSPWeb] Reclaimed")) { // everything loaded, files deleted
+      attempt("cloud fix", restoreClouds);
+      attempt("mods", forgetAdded);
+    } else if (/Scene Change : From LOADING/.test(line)) { // the main menu opens
       console.log = originalLog;
-      try { fixDrag(); } catch (err) { console.error("[KSPWeb Fixes] drag fix failed:", err); }
-    }
+      attempt("mods", reportLoaded);
+    } else countLoaded(line);
   };
 
   // ---------------------------------------------------------------------------
@@ -433,5 +515,6 @@
     }
   }
 
+/*MODS*/
   log("loaded");
 })();

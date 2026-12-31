@@ -1,4 +1,4 @@
-// Builds ../kspweb-fixes.user.js from fixes.src.js + drag-measurements.json, and puts the version and bookmark on the pages.
+// Builds ../kspweb-fixes.user.js from the files in this folder, and puts the version and bookmark on the pages.
 // usage: node src/make.js
 "use strict";
 const fs = require("fs"), path = require("path"), at = (f) => path.join(__dirname, f);
@@ -9,7 +9,10 @@ for (const url in res) {
   const list = res[url].map((c) => (c.keep || !c.f || c.f.some(([a, d]) => !(a >= 0) || !(d >= 0)) ? 0 : (cubes++, c.f.flatMap(([a, d]) => [n(a), n(d)]))));
   if (list.some(Boolean)) data[url.replace("Squad/Parts/", "")] = list;
 }
-const out = fs.readFileSync(at("fixes.src.js"), "utf8").replace("/*DRAG_DATA*/{}", () => JSON.stringify(data));
+const read = (f) => fs.readFileSync(at(f), "utf8");
+const indent = (code) => code.trimEnd().replace(/^(?=.)/gm, "  ");
+const mods = indent(read("modulemanager.js")) + "\n\n" + read("mods.js").replace("/*KNOWN_MODULES*/", () => read("known-modules.txt").trim()) + ["game.js", "planets.js", "boom.js", "planetwindow.js"].map((f) => "\n" + read(f)).join("");
+const out = read("fixes.src.js").replace("/*DRAG_DATA*/{}", () => JSON.stringify(data)).replace("/*MODS*/", () => mods);
 fs.writeFileSync(at("../kspweb-fixes.user.js"), out);
 const version = /@version\s+(\S+)/.exec(out)[1];
 const bookmark = "javascript:" + fs.readFileSync(at("bookmark.js"), "utf8").replace(/^\/\/.*$/gm, "").replace(/\s*\n\s*/g, "");

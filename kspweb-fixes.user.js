@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.4.0
-// @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles.
+// @version      0.5.0
+// @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
 // @run-at       document-start
 // @inject-into  page
@@ -21,7 +21,7 @@
   };
 
   // A short note on the page, so you can tell whether the fixes are on.
-  function note(text) {
+  function note(text, seconds = 6) {
     const show = () => {
       const old = document.getElementById("kspwebFixesNote");
       if (old) old.remove();
@@ -33,7 +33,7 @@
         "max-width:90vw;padding:12px 18px;border-radius:4px;background:#e3b11c;color:#202326;" +
         "font:600 16px/1.35 system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.4);pointer-events:none";
       document.body.append(el);
-      setTimeout(() => el.remove(), 6000);
+      if (seconds) setTimeout(() => el.remove(), seconds * 1000);
     };
     if (document.body) show();
     else document.addEventListener("DOMContentLoaded", show);
@@ -223,7 +223,7 @@
     if (!/Build\.loader\.js/.test((e.target && e.target.src) || "")) return;
     const create = window.createUnityInstance;
     window.createUnityInstance = (canvasEl, config, onProgress) => {
-      config.preRun = [(m) => { gameModule = m; }].concat(config.preRun || []);
+      config.preRun = [(m) => { gameModule = m; holdForMods(m); }].concat(config.preRun || []);
       return create(canvasEl, config, onProgress);
     };
   }, true);
@@ -283,14 +283,96 @@
     log("drag: corrected", fixed, "part shapes");
   }
 
-  // Unpacking finishes with this message, before the parts are loaded.
+  // ---------------------------------------------------------------------------
+  // Fix 9: EVE is on, but there are no clouds
+  //
+  // Three things stop them. After loading, the port deletes all textures to save
+  // memory, but EVE only reads its cloud textures later. The cloud settings also
+  // name textures that were never shipped, and use a shadow shader that is not in
+  // the build. EVE drops a whole layer for any of these.
+  // ---------------------------------------------------------------------------
+  const CLOUDS = "/ksp/GameData/StockVolumetricClouds/Clouds/";
+  const cloudTextures = [];
+  function keepClouds() {
+    const settings = findFile(CLOUDS + "clouds.cfg");
+    if (!settings) return;
+    for (const { path, node } of filesIn(CLOUDS + "Textures/")) if (/\.ktex$/.test(path)) cloudTextures.push([path, contentOf(node)]);
+    const lost = (v) => /^StockVolumetricClouds\//.test(v) && !findFile(GAMEDATA + v + ".ktex");
+    const prune = (n) => {
+      n.vals = n.vals.filter(([, v]) => !lost(v));
+      n.nodes = n.nodes.filter((c) => c.name !== "shadowMaterial" && !c.vals.some(([k, v]) => k === "value" && lost(v)));
+      n.nodes.forEach(prune);
+    };
+    const doc = MM.parse(text(contentOf(settings)));
+    for (const list of doc.nodes) for (const layer of list.nodes) {
+      if (!layer.nodes.some((c) => c.name === "layer2D")) continue;
+      // The volumetric version does nothing in this build, the flat one works.
+      layer.nodes = layer.nodes.filter((c) => c.name !== "layerRaymarchedVolumeV5");
+      prune(layer);
+    }
+    setContent(settings, new TextEncoder().encode(MM.print(doc)));
+  }
+  function restoreClouds() {
+    for (const [path, bytes] of cloudTextures) addFile(path, bytes);
+    if (cloudTextures.length) log("clouds: kept", cloudTextures.length, "textures for EVE");
+    cloudTextures.length = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fix 10: broken models and textures once the game uses more than 2 GB
+  //
+  // Addresses above 2 GB reach JavaScript as negative numbers. The port corrects
+  // that in most places, but not where it hands memory to WebGL 2, so the browser
+  // refuses the data. Only switched on when the memory gets that big.
+  // ---------------------------------------------------------------------------
+  function fixBigMemory() {
+    const gl = window.WebGL2RenderingContext && WebGL2RenderingContext.prototype;
+    if (!gl) return;
+    const fix = (name, view, index) => {
+      const original = gl[name];
+      if (!original) return;
+      gl[name] = function (...args) {
+        const heap = args[view];
+        if (args[index] < 0 && ArrayBuffer.isView(heap)) {
+          args[view] = heap.subarray(args[index] + 2 ** 32 / heap.BYTES_PER_ELEMENT);
+          args[index] = 0;
+        }
+        return original.apply(this, args);
+      };
+    };
+    // name, position of the memory, position of the address
+    for (const type of ["fv", "iv", "uiv"]) for (const n of [1, 2, 3, 4]) fix("uniform" + n + type, 1, 2);
+    for (const name of ["uniformMatrix2fv", "uniformMatrix3fv", "uniformMatrix4fv", "clearBufferfv", "clearBufferiv", "clearBufferuiv", "getBufferSubData", "bufferSubData"]) fix(name, 2, 3);
+    fix("bufferData", 1, 3);
+    fix("readPixels", 6, 7);
+    fix("texImage2D", 8, 9); fix("texSubImage2D", 8, 9); fix("texImage3D", 9, 10); fix("texSubImage3D", 10, 11);
+    fix("compressedTexImage2D", 6, 7); fix("compressedTexSubImage2D", 7, 8); fix("compressedTexImage3D", 7, 8); fix("compressedTexSubImage3D", 9, 10);
+    log("more than 2 GB of memory in use: fixed how it reaches the graphics card");
+  }
+  const growMemory = WebAssembly.Memory.prototype.grow;
+  WebAssembly.Memory.prototype.grow = function (pages) {
+    const before = growMemory.call(this, pages);
+    if (this.buffer.byteLength > 2 ** 31) { WebAssembly.Memory.prototype.grow = growMemory; attempt("big memory fix", fixBigMemory); }
+    return before;
+  };
+
+  // The game's own messages say how far it is.
+  const attempt = (name, work) => { try { work(); } catch (err) { console.error("[KSPWeb Fixes] " + name + " failed:", err); } };
   const originalLog = console.log;
   console.log = function (...args) {
     originalLog.apply(console, args);
-    if (typeof args[0] === "string" && args[0].includes("[KSPWeb] Virtual filesystem ready")) {
+    const line = typeof args[0] === "string" ? args[0] : "";
+    if (line.includes("[KSPWeb] Virtual filesystem ready")) { // unpacked, parts not loaded yet
+      attempt("drag fix", fixDrag);
+      attempt("cloud fix", keepClouds);
+      attempt("mods", addPrepared);
+    } else if (line.includes("[KSPWeb] Reclaimed")) { // everything loaded, files deleted
+      attempt("cloud fix", restoreClouds);
+      attempt("mods", forgetAdded);
+    } else if (/Scene Change : From LOADING/.test(line)) { // the main menu opens
       console.log = originalLog;
-      try { fixDrag(); } catch (err) { console.error("[KSPWeb Fixes] drag fix failed:", err); }
-    }
+      attempt("mods", reportLoaded);
+    } else countLoaded(line);
   };
 
   // ---------------------------------------------------------------------------
@@ -432,6 +514,1156 @@
       };
     }
   }
+
+  // A small ModuleManager: applies KSP mod patches to part configs. Works on plain text in, plain text out.
+  const MM = (() => {
+    const parse = (text) => {
+      const root = { name: "", vals: [], nodes: [] }, stack = [root];
+      let last = "";
+      for (let line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+        line = line.replace(/\/\/.*$/, "");
+        const bits = line.split(/([{}])/); // like the game, braces always count, even in the middle of a line
+        for (let bit of bits) {
+          if (!(bit = bit.trim())) continue;
+          const top = stack[stack.length - 1];
+          if (bit === "{") { const n = { name: last, vals: [], nodes: [] }; top.nodes.push(n); stack.push(n); last = ""; }
+          else if (bit === "}") { if (stack.length > 1) stack.pop(); last = ""; }
+          else if (bit.includes("=")) { const i = bit.indexOf("="); top.vals.push([bit.slice(0, i).trim(), bit.slice(i + 1).trim()]); }
+          else last = bit;
+        }
+      }
+      return root;
+    };
+    const print = (n, pad = "") => n.vals.map(([k, v]) => `${pad}${k} = ${v}\n`).join("") +
+      n.nodes.map((c) => `${pad}${c.name}\n${pad}{\n${print(c, pad + "\t")}${pad}}\n`).join("");
+    const copy = (n) => ({ name: n.name, vals: n.vals.map((v) => [...v]), nodes: n.nodes.map(copy) });
+    const value = (n, k) => { const v = n.vals.find((x) => x[0] === k); return v && v[1]; };
+    const wild = (p, s) => p.split("|").some((q) => new RegExp("^" + q.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(s));
+    // Splits on a character, but not inside brackets.
+    const split = (s, chars) => { const out = [""]; let d = 0; for (const c of s) { if (c === "[") d++; if (c === "]") d--; if (!d && chars.includes(c)) out.push(""); else out[out.length - 1] += c; } return out; };
+    // "@MODULE[ModuleEngines*]:HAS[#a[b]],1" -> its pieces
+    const head = (s) => {
+      const parts = split(s, ":"), tags = {};
+      let first = parts.shift(), index = null;
+      const cut = (t) => { const [a, i] = split(t, ","); if (i !== undefined) index = i.trim(); return a; };
+      first = cut(first);
+      for (const p of parts) { const m = /^(\w+)(?:\[(.*)\])?$/s.exec(cut(p).trim()); if (m) tags[m[1].toUpperCase()] = m[2] || ""; }
+      const m = /^([@!\-%&+$|#*]?)([^[]*)(?:\[(.*)\])?$/s.exec(first.trim()) || [];
+      return { op: m[1] || "", type: (m[2] || "").trim(), sel: m[3], index, tags };
+    };
+    const has = (n, rule) => split(rule, ",&").every((r) => {
+      r = r.trim(); if (!r) return true;
+      const h = /^([@!#~\-])([^[]*)(?:\[(.*?)\])?(:HAS\[(.*)\])?$/s.exec(r); if (!h) return true;
+      const [, op, key, arg, , deep] = h;
+      if (op === "#" || op === "~") { const hit = n.vals.some(([k, v]) => wild(key, k) && (arg === undefined || arg === "" || wild(arg, v))); return op === "#" ? hit : !hit; }
+      const hit = n.nodes.some((c) => c.name === key && (!arg || wild(arg, value(c, "name") || "")) && (!deep || has(c, deep)));
+      return op === "@" ? hit : !hit;
+    });
+    const needs = (rule, mods) => split(rule, ",&").every((g) => g.split("|").some((x) => { x = x.trim(); const no = /^!/.test(x); const on = mods.has(x.replace(/^!/, "").toLowerCase()); return no ? !on : on; }));
+    const pick = (list, index) => (index === "*" ? list : list.slice(+(index || 0)).slice(0, 1));
+    const clean = (n, mods) => {
+      const h = head(n.name);
+      return { name: h.type || n.name, vals: n.vals.map(([k, v]) => [k.replace(/^[%&]/, ""), v]), nodes: n.nodes.filter((c) => { const t = head(c.name).tags.NEEDS; return t === undefined || needs(t, mods); }).filter((c) => !/^[!-]/.test(c.name)).map((c) => clean(c, mods)) };
+    };
+    const apply = (target, patch, mods) => {
+      for (const [raw, v] of patch.vals) {
+        const m = /^([@!\-%&]?)([^,\s]+?)\s*(?:,\s*([\d*]+))?\s*([+\-*/^!]?)$/.exec(raw);
+        if (!m) { target.vals.push([raw, v]); continue; }
+        const [, op, key, index, math] = m, hits = pick(target.vals.filter((x) => wild(key, x[0])), index);
+        if (op === "!" || op === "-") target.vals = target.vals.filter((x) => !(index === undefined ? wild(key, x[0]) : hits.includes(x)));
+        else if (op === "@" || (op === "%" && hits.length)) for (const x of hits) {
+          if (math === "^") { const [, a, b] = v.split(v[0]); x[1] = x[1].replace(new RegExp(a, "g"), b); }
+          else if (math) { const a = +x[1], b = +v; x[1] = String({ "+": a + b, "-": a - b, "*": a * b, "/": a / b, "!": a ** b }[math]); }
+          else x[1] = v;
+        }
+        else if (op === "&" ? !hits.length : true) target.vals.push([key, v]);
+      }
+      for (const p of patch.nodes) {
+        const h = head(p.name);
+        if (h.tags.NEEDS !== undefined && !needs(h.tags.NEEDS, mods)) continue;
+        if (!h.op) { target.nodes.push(clean(p, mods)); continue; }
+        const all = target.nodes.filter((c) => c.name === h.type && (!h.sel || wild(h.sel, value(c, "name") || "")) && (h.tags.HAS === undefined || has(c, h.tags.HAS)));
+        const hits = pick(all, h.index);
+        if (h.op === "!" || h.op === "-") target.nodes = target.nodes.filter((c) => !hits.includes(c));
+        else if (h.op === "@" || (h.op === "%" && hits.length)) hits.forEach((c) => apply(c, p, mods));
+        else if (h.op === "+" || h.op === "$") for (const c of hits) { const d = copy(c); apply(d, p, mods); target.nodes.push(d); }
+        else if (h.op === "%" || (h.op === "&" && !hits.length)) { const d = { name: h.type, vals: h.sel ? [["name", h.sel]] : [], nodes: [] }; apply(d, p, mods); target.nodes.push(d); }
+      }
+    };
+      // Runs all patches over all config nodes, in ModuleManager's order.
+    // files: [{ nodes }], patches: [node]. Returns the files that changed.
+    const run = (files, patches, mods, skip = () => false) => {
+      for (const p of patches) { const f = head(p.name).tags.FOR; if (f) mods.add(f.toLowerCase()); }
+      const order = (t) => {
+        if ("FIRST" in t) return "0"; if ("LAST" in t) return "8" + t.LAST.toLowerCase(); if ("FINAL" in t) return "9";
+        for (const [i, k] of ["BEFORE", "FOR", "AFTER"].entries()) if (k in t) return "2" + t[k].toLowerCase() + "\u0001" + i;
+        return "1";
+      };
+      const list = patches.map((node, i) => ({ node, i, h: head(node.name) }))
+        .filter(({ h }) => (h.tags.NEEDS === undefined || needs(h.tags.NEEDS, mods)) && ["BEFORE", "AFTER"].every((k) => !(k in h.tags) || mods.has(h.tags[k].toLowerCase())))
+        .map((x) => ({ ...x, key: order(x.h.tags) })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.i - b.i));
+      const changed = new Set(), byType = new Map(); let applied = 0;
+      const add = (file, node) => { if (!byType.has(node.name)) byType.set(node.name, []); byType.get(node.name).push({ file, node }); };
+      for (const file of files) for (const node of file.nodes) add(file, node);
+      for (const { node: p, h } of list) {
+        let hit = false;
+        for (const t of [...(byType.get(h.type) || [])]) {
+          if (h.sel !== undefined && !wild(h.sel.replace(/,/g, "|"), value(t.node, "name") || "")) continue;
+          if (h.tags.HAS !== undefined && !has(t.node, h.tags.HAS)) continue;
+          if (skip(t.node, p)) continue;
+          hit = true; changed.add(t.file);
+          if (h.op === "!" || h.op === "-") { t.file.nodes = t.file.nodes.filter((n) => n !== t.node); byType.set(h.type, byType.get(h.type).filter((x) => x !== t)); }
+          else if (h.op === "+" || h.op === "$") { const c = copy(t.node); apply(c, p, mods); t.file.nodes.push(c); add(t.file, c); }
+          else { apply(t.node, p, mods); t.node.patched = true; }
+        }
+        if (hit) applied++;
+      }
+      return { changed, applied };
+    };
+    // A config node without its :NEEDS and other tags, or null if it is not wanted.
+    const plain = (n, mods) => { const t = head(n.name).tags; return t.NEEDS !== undefined && !needs(t.NEEDS, mods) ? null : clean(n, mods); };
+    const isPatch = (n) => /^[@+$%!\-|]/.test(n.name);
+    return { parse, print, head, has, needs, wild, value, apply, run, plain, isPatch };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // My mods: import the normal zip of a desktop KSP mod
+  //
+  // Works for models, textures and configs. Plugin code (.dll) cannot run,
+  // because the port's code is compiled ahead of time. The zip is kept in this
+  // browser. Unzipping has to wait for the browser, so prepareMods does it while
+  // the game downloads, and the game does not start before it is done. The game
+  // looks for mods in the same moment it has unpacked its own files, so then
+  // applyMods writes everything without waiting for anything.
+  // ---------------------------------------------------------------------------
+  const KNOWN_MODULES = new Set("ActionModule AdjusterPartModuleBase AutopilotModule AxisGroupsModule AxisTestModule BackgroundEngine CModuleFuelLine CModuleLinkedMesh CModuleStrut CameraFXModule CompoundPartModule ComputerModule ConstructPartModuleFieldsMethod DMModuleScienceAnimateFields DisplayModule DynamicModule DynamicModuleList FXModuleAnimateRCS FXModuleAnimateThrottle FXModuleConstrainPosition FXModuleLookAtConstraint FXModuleParams FXModuleThrottleEffects FlagDecal FlagDecalBackground FlightEngineerModule IActionModule IAnalyticOverheatModule IAnimatedModule IContractObjectiveModule IModule IModuleInfo IScalarModule ISectionModule ITestModule InternalModule KOSNameTag KSPModule KerbalEVA KerbalSeat LaunchClamp MEGUIParameterAwardModule MEGUIParameterDynamicModule MEGUIParameterDynamicModuleList MEGUI_DynamicModule MEGUI_DynamicModuleList MEScoreModule MechJebAR202 MechJebCore MechJebModuleAscentBaseAutopilot MechJebModuleAscentClassicAutopilot MechJebModuleAscentClassicPathMenu MechJebModuleAscentMenu MechJebModuleAscentPSGAutopilot MechJebModuleAscentPSGSettingsMenu MechJebModuleAscentSettings MechJebModuleAscentSettingsMenu MechJebModuleAttitudeAdjustment MechJebModuleAttitudeController MechJebModuleAutonomousSettings MechJebModuleAutonomousWindow MechJebModuleCustomInfoWindow MechJebModuleCustomWindowEditor MechJebModuleDebugArrows MechJebModuleDeployableAntennaController MechJebModuleDeployableController MechJebModuleDockingAutopilot MechJebModuleDockingGuidance MechJebModuleFlightRecorder MechJebModuleFlightRecorderGraph MechJebModuleGuidanceController MechJebModuleHoverslamAutopilot MechJebModuleHoverslamSimulation MechJebModuleInfoItems MechJebModuleLandingAutopilot MechJebModuleLandingGuidance MechJebModuleLandingPredictions MechJebModuleManeuverPlanner MechJebModuleMenu MechJebModuleNodeEditor MechJebModuleNodeExecutor MechJebModulePSGGlueBall MechJebModuleRCSBalancer MechJebModuleRCSBalancerWindow MechJebModuleRCSController MechJebModuleRendezvousAutopilot MechJebModuleRendezvousAutopilotWindow MechJebModuleRendezvousGuidance MechJebModuleRoverController MechJebModuleRoverWindow MechJebModuleSettings MechJebModuleSmartASS MechJebModuleSmartRcs MechJebModuleSolarPanelController MechJebModuleSpinupController MechJebModuleStageStats MechJebModuleStagingController MechJebModuleTargetController MechJebModuleThrustController MechJebModuleThrustWindow MechJebModuleTranslatron MechJebModuleWarpController MechJebModuleWarpHelper MechJebModuleWaypointHelpWindow MechJebModuleWaypointWindow ModuleAblator ModuleActiveRadiator ModuleAeroSurface ModuleAlternator ModuleAnalysisResource ModuleAnchoredDecoupler ModuleAnimateGeneric ModuleAnimateHeat ModuleAnimationGroup ModuleAnimationSetter ModuleAnimatorLandingGear ModuleAsteroid ModuleAsteroidAnalysis ModuleAsteroidDrill ModuleAsteroidInfo ModuleAsteroidResource ModuleBiomeScanner ModuleCargoBay ModuleCargoPart ModuleColorChanger ModuleComet ModuleCometAnalysis ModuleCometDrill ModuleCometInfo ModuleCometResource ModuleCommand ModuleConductionMultiplier ModuleControlSurface ModuleCoreHeat ModuleDataTransmitter ModuleDecouple ModuleDecouplerBase ModuleDeployableAntenna ModuleDeployablePart ModuleDeployableRadiator ModuleDeployableSolarPanel ModuleDisplaceTweak ModuleDockingNode ModuleDragAreaModifier ModuleDragModifier ModuleDynamicNodes ModuleEffectTest ModuleEngines ModuleEnginesExtensions ModuleEnginesFX ModuleEnviroSensor ModuleEvaChute ModuleEvent ModuleExperienceManagement ModuleFlightDisplay ModuleFuelJettison ModuleGPS ModuleGenerator ModuleGimbal ModuleGrappleNode ModuleGroundCommsPart ModuleGroundExpControl ModuleGroundExperiment ModuleGroundPart ModuleGroundSciencePart ModuleHeatEffects ModuleInfo ModuleInventoryPart ModuleJettison ModuleJointMotor ModuleJointMotorTest ModuleJointPivot ModuleKerbNetAccess ModuleLiftingSurface ModuleLight ModuleMirrorPlacement ModuleOrbitalScanner ModuleOrbitalSurveyor ModuleOverheatDisplay ModuleParachute ModulePartFirework ModulePartVariants ModulePhysicMaterial ModuleProbeControlPoint ModuleProceduralFairing ModuleRCS ModuleRCSExtensions ModuleRCSFX ModuleReactionWheel ModuleRelayEnabler ModuleRemoteController ModuleReplace ModuleResource ModuleResourceAutoShiftState ModuleResourceConverter ModuleResourceDrain ModuleResourceHandler ModuleResourceHarvester ModuleResourceIntake ModuleResourceScanner ModuleRobotArmScanner ModuleRoboticController ModuleRoboticRotationServo ModuleRoboticServoHinge ModuleRoboticServoPiston ModuleRoboticServoRotor ModuleRotatingJoint ModuleSAS ModuleSampleCollector ModuleSampleContainer ModuleScienceContainer ModuleScienceConverter ModuleScienceExperiment ModuleScienceLab ModuleSeeThroughObject ModuleServiceModule ModuleSpaceObjectAnalysis ModuleSpaceObjectInfo ModuleSpaceObjectResource ModuleStatusLight ModuleStructuralNode ModuleStructuralNodeToggle ModuleSurfaceFX ModuleTestSubject ModuleToggleCrossfeed ModuleTripLogger ModuleWheelBase ModuleWheelBogey ModuleWheelBrakes ModuleWheelDamage ModuleWheelDeployment ModuleWheelLock ModuleWheelMotor ModuleWheelMotorSteering ModuleWheelSteering ModuleWheelSubmodule ModuleWheelSuspension MultiModeEngine PartModule PartModuleFXSetter PartModuleFields PartModuleFieldsFactory PartModuleList PartModuleUtil PartStatsUpgradeModule ProtoModuleDecoupler ProtoModuleEngine ProtoPartModuleSnapshot ProtoScenarioModule ReadoutModule ReadoutModuleConfigNode RemoteTechAntennaModuleFields RetractableLadder ScalarModuleSetHandler ScenarioModule ScoreModule ScoreModule_Accuracy ScoreModule_Completion ScoreModule_Modifier ScoreModule_Resource ScoreModule_Time SectionModule SectionModuleTS SentinelModule StandaloneInputModuleCustom TapeDriveAnimator TestModule UpgradeModule VesselModule VesselModuleManager VesselModuleWrapper VesselStatePartModuleExtension kOSLightModule kOSProcessor kOSVesselModule v110_WheelModuleOverhaul v180_ModuleAeroSurface v180_ModuleControlSurface".split(" "));
+  const GAMEDATA = "/ksp/GameData/";
+  const IMAGE = /\.(dds|png|tga|jpe?g|mbm|truecolor)$/i;
+  const text = (bytes) => new TextDecoder().decode(bytes);
+  const bare = (path) => path.replace(/\.[^./]+$/, "").toLowerCase();
+  const folder = (path) => path.slice(0, path.lastIndexOf("/") + 1);
+  const values = (node, out = []) => { for (const [, v] of node.vals) out.push(v); for (const c of node.nodes) values(c, out); return out; };
+
+  // --- storage: settings and zips apart, so a changed setting does not copy the zip
+  function store(name, mode, work) {
+    return new Promise((done, fail) => {
+      const open = indexedDB.open("kspweb-mods", 1);
+      open.onupgradeneeded = () => { open.result.createObjectStore("mods", { keyPath: "id" }); open.result.createObjectStore("zips"); };
+      open.onerror = () => fail(open.error);
+      open.onsuccess = () => {
+        const db = open.result, t = db.transaction(name, mode), request = work(t.objectStore(name));
+        t.oncomplete = () => { db.close(); done(request.result); };
+        t.onerror = t.onabort = () => { db.close(); fail(t.error || new Error("could not save")); };
+      };
+    });
+  }
+  const listMods = () => store("mods", "readonly", (s) => s.getAll());
+  async function saveMod(mod) {
+    await store("mods", "readwrite", (s) => s.put(mod));
+    rememberMods();
+  }
+  // The launch has to know right away whether there is anything to add.
+  const rememberMods = async () => localStorage.setItem("kspwebMods", (await listMods()).some((m) => m.on) ? "1" : "0");
+  async function removeMod(id) {
+    await store("mods", "readwrite", (s) => s.delete(id));
+    await store("zips", "readwrite", (s) => s.delete(id));
+    rememberMods();
+  }
+
+  // --- zip files, read piece by piece so a big mod does not fill the memory
+  async function openZip(blob) {
+    const read = async (at, size) => new DataView(await blob.slice(at, at + size).arrayBuffer());
+    const start = Math.max(0, blob.size - 65557), tail = await read(start, 65557);
+    let end = tail.byteLength - 22;
+    while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+    if (end < 0) throw new Error("This is not a zip file.");
+    const count = tail.getUint16(end + 10, true), size = tail.getUint32(end + 12, true), at = tail.getUint32(end + 16, true);
+    if (count === 0xffff || at === 0xffffffff) throw new Error("This zip is too big to read (zip64).");
+    const dir = await read(at, size), entries = [];
+    for (let i = 0, p = 0; i < count; i++) {
+      if (dir.getUint32(p, true) !== 0x02014b50) throw new Error("This zip is damaged.");
+      const n = dir.getUint16(p + 28, true);
+      const name = text(new Uint8Array(dir.buffer, p + 46, n)).replace(/\\/g, "/");
+      entries.push({ name, locked: dir.getUint16(p + 8, true) & 1, method: dir.getUint16(p + 10, true), packed: dir.getUint32(p + 20, true), size: dir.getUint32(p + 24, true), at: dir.getUint32(p + 42, true) });
+      p += 46 + n + dir.getUint16(p + 30, true) + dir.getUint16(p + 32, true);
+    }
+    const get = async (e) => {
+      if (e.locked) throw new Error("This zip has a password.");
+      const h = await read(e.at, 30), from = e.at + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+      const data = blob.slice(from, from + e.packed);
+      if (e.method === 0) return new Uint8Array(await data.arrayBuffer());
+      if (e.method !== 8) throw new Error("This zip uses a packing method browsers cannot read.");
+      return new Uint8Array(await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+    };
+    // Paths inside GameData, or everything if the zip has no GameData folder.
+    const good = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes(".."));
+    const inside = (e) => /^(?:[^/]+\/)?GameData\/(.+)$/i.exec(e.name);
+    const list = good.some(inside) ? good.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
+      : good.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name }));
+    return { files: list, all: good, get };
+  }
+
+  // "ReStock/Patches/Engine/x.cfg" -> "Engine". Other files belong to no group.
+  const groupOf = (path) => { const m = /^[^/]+\/Patches\/([^/]+)\/[^/]+$/i.exec(path); return m && m[1]; };
+
+  // Changes made for a mod's own plugin, which is missing here.
+  function withoutPlugin(node, missing, hidden) {
+    const known = [];
+    for (const c of node.nodes) {
+      const name = /^[%&]?MODULE$/.test(c.name) ? MM.value(c, "name") : null;
+      if (!name || KNOWN_MODULES.has(name)) { known.push(c); continue; }
+      if (name === "ModuleRestockLaunchClamp") { c.vals.find((v) => v[0] === "name")[1] = "LaunchClamp"; known.push(c); continue; }
+      const look = c.nodes.filter((n) => n.name === "LOOKATCONSTRAINT");
+      if (name === "ModuleRestockConstraints" && look.length) {
+        known.push({ name: "MODULE", vals: [["name", "FXModuleLookAtConstraint"]], nodes: look.map((n) => ({ ...n, name: "CONSTRAINTLOOKFX" })) });
+        continue;
+      }
+      if (name === "ModuleRestockDepthMask") hidden.add(MM.value(c, "maskTransform"));
+      missing.add(name);
+    }
+    node.nodes = known;
+    return node;
+  }
+  // This one moves its parts in another way than the game's own module does.
+  const NEEDS_PLUGIN = (n) => n.name === "MODULE" && MM.value(n, "name") === "ModuleRestockLinkedMesh";
+
+  // --- import
+  async function importZip(file) {
+    const zip = await openZip(file), count = {};
+    const missing = new Set(), hidden = new Set(), groups = {}; let parts = 0, patches = 0;
+    for (const f of zip.files) {
+      if (!/\.cfg$/i.test(f.path)) continue;
+      for (const n of MM.parse(text(await zip.get(f))).nodes) {
+        const patch = MM.isPatch(n);
+        if (n.name.startsWith("PART")) parts++; else if (patch) patches++; else continue;
+        const top = f.path.split("/")[0];
+        count[top] = (count[top] || 0) + (patch ? 1 : 1000);
+        if (patch && groupOf(f.path)) groups[groupOf(f.path)] = true;
+        const needs = MM.head(n.name).tags.NEEDS;
+        if (needs === undefined) withoutPlugin(n, missing, hidden);
+      }
+    }
+    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+    if (!name) throw new Error(zip.all.some((f) => /\.dll$/i.test(f.name) && !/ModuleManager/i.test(f.name)) ? "this mod is only plugin code, and plugins can't run in this port." : "there are no parts or patches in this zip.");
+    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, missing: [...missing].sort() };
+    await store("zips", "readwrite", (s) => s.put(file, mod.id));
+    await saveMod(mod);
+    return mod;
+  }
+
+  // --- textures: leave out the biggest versions, which a .dds file stores first
+  function shrinkTexture(bytes, times) {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    if (bytes.length < 128 || v.getUint32(0, true) !== 0x20534444) return bytes;
+    const block = { 0x31545844: 8, 0x33545844: 16, 0x35545844: 16 }[v.getUint32(84, true)];
+    let h = v.getUint32(12, true), w = v.getUint32(16, true), mips = v.getUint32(28, true), skip = 0;
+    const size = () => Math.max(1, (w + 3) >> 2) * Math.max(1, (h + 3) >> 2) * block;
+    if (!block) return bytes;
+    while (times-- > 0 && mips > 1 && Math.min(w, h) > 128) { skip += size(); w >>= 1; h >>= 1; mips--; }
+    if (!skip) return bytes;
+    const out = new Uint8Array(bytes.length - skip);
+    out.set(bytes.subarray(0, 128));
+    out.set(bytes.subarray(128 + skip), 128);
+    const o = new DataView(out.buffer);
+    o.setUint32(12, h, true); o.setUint32(16, w, true); o.setUint32(20, size(), true); o.setUint32(28, mips, true);
+    return out;
+  }
+
+  // Makes objects inside a .mu model invisible by setting their scale to zero.
+  function hideInModel(bytes, names) {
+    for (const name of names) {
+      const key = [0, 0, 0, 0, name.length, ...new TextEncoder().encode(name)];
+      for (let i = bytes.indexOf(name.length); i >= 0; i = bytes.indexOf(name.length, i + 1)) {
+        if (i < 4 || !key.every((b, k) => bytes[i - 4 + k] === b)) continue;
+        const scale = i + 1 + name.length + 28; // after position and rotation
+        if (scale + 12 <= bytes.length) bytes.fill(0, scale, scale + 12);
+      }
+    }
+  }
+
+  // --- the game's files
+  const contentOf = (node) => node.contents.slice(0, node.usedBytes);
+  function setContent(node, bytes) { node.contents = bytes; node.usedBytes = bytes.length; }
+  function filesIn(path, out = []) {
+    const dir = findFile(path);
+    for (const [name, node] of Object.entries((dir && dir.contents) || {})) {
+      if (ArrayBuffer.isView(node.contents) || typeof node.usedBytes === "number") out.push({ path: path + name, node });
+      else if (node.contents) filesIn(path + name + "/", out);
+    }
+    return out;
+  }
+  function addFile(path, bytes) {
+    gameModule.FS_createPath("/", folder(path).slice(1, -1), true, true);
+    if (findFile(path)) return setContent(findFile(path), bytes);
+    gameModule.FS_createDataFile(folder(path).slice(0, -1), path.slice(path.lastIndexOf("/") + 1), bytes, true, true, true);
+  }
+
+  // --- launch, part 1: unzip everything the mods' configs name
+  const added = []; // emptied once the game has loaded them
+  let prepared = null;
+  async function prepareMods(progress) {
+    const mods = (await listMods()).filter((m) => m.on);
+    if (!mods.length) return null;
+    progress("Reading mods...");
+    const present = new Set(["squad"]), blacklist = [], configs = [], lookup = new Map(), byBare = new Map();
+    for (const m of mods) {
+      m.zip = await openZip(await store("zips", "readonly", (s) => s.get(m.id)));
+      for (const f of m.zip.files) if (f.path.includes("/")) present.add(f.path.split("/")[0].toLowerCase());
+    }
+    for (const m of mods) for (const f of m.zip.files) {
+      const path = f.path.toLowerCase();
+      if (/\.(mu|dds|png|tga|jpe?g|mbm|truecolor)$/.test(path)) {
+        lookup.set(path, { f, m });
+        if (!byBare.has(bare(path))) byBare.set(bare(path), []);
+        byBare.get(bare(path)).push(path);
+      }
+      if (/\.restockblacklist$/.test(path)) blacklist.push(...text(await m.zip.get(f)).split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+      if (!/\.cfg$/.test(path) || m.groups[groupOf(f.path)] === false) continue;
+      const bytes = await m.zip.get(f);
+      configs.push({ path: f.path, bytes, nodes: MM.parse(text(bytes)).nodes });
+    }
+
+    // Read them, several at a time. Models name the textures they use.
+    const assets = new Map(), uses = new Map(); let done = 0;
+    const load = async (paths) => {
+      const queue = [...paths].filter((p) => !assets.has(p));
+      await Promise.all(Array.from({ length: 6 }, async () => {
+        for (let path; (path = queue.pop());) {
+          const { f, m } = lookup.get(path);
+          let bytes = await m.zip.get(f);
+          if (path.endsWith(".mu")) {
+            const inside = new TextDecoder("latin1").decode(bytes).toLowerCase(), here = folder(path);
+            uses.set(path, [...lookup.keys()].filter((t) => IMAGE.test(t) && folder(t) === here && inside.includes(bare(t).slice(here.length) + ".")));
+          } else bytes = shrinkTexture(bytes, m.shrink);
+          assets.set(path, { path: f.path, bytes });
+          if (++done % 10 === 0) progress("Reading mods: " + done + " files");
+        }
+      }));
+    };
+    const wanted = wantedBy(configs.map((c) => ({ ...c, mod: true })), byBare);
+    await load([...wanted].filter((p) => p.endsWith(".mu")));
+    for (const list of uses.values()) for (const t of list) wanted.add(t);
+    await load([...wanted].filter((p) => !p.endsWith(".mu")));
+    return { names: mods.map((m) => m.name), present, blacklist, configs, byBare, assets, uses };
+  }
+
+  // The models and textures that these configs ask for. The rest stays in the zip.
+  function wantedBy(files, byBare) {
+    const wanted = new Set(), want = (name) => { for (const path of byBare.get(name) || []) wanted.add(path); };
+    const models = new Map();
+    for (const list of byBare.values()) for (const path of list) {
+      if (/\/flags\//.test(path)) wanted.add(path);
+      if (path.endsWith(".mu")) models.set(folder(path), [...(models.get(folder(path)) || []), path]);
+    }
+    for (const f of files) {
+      for (const n of f.nodes) for (const v of values(n)) for (const one of v.split(",")) { const s = one.trim().replace(/\\/g, "/").toLowerCase(); want(s); want(bare(s)); }
+      // Without a MODEL node, a part or prop uses the model next to its config.
+      if (f.mod && f.nodes.some((n) => /^(PART|PROP|INTERNAL)\b/.test(n.name) && !n.nodes.some((c) => c.name === "MODEL"))) {
+        for (const path of models.get(folder(f.path.replace(GAMEDATA, "")).toLowerCase()) || []) wanted.add(path);
+      }
+    }
+    return wanted;
+  }
+
+  // --- launch, part 2: patch the game's configs and add the files. The game is
+  // waiting inside this call, so nothing in here may be asynchronous.
+  function applyMods({ names, present, blacklist, configs, byBare, assets, uses }) {
+    const missing = new Set(), hidden = new Set(), patches = [], files = [], raw = [];
+    for (const f of Object.keys(findFile(GAMEDATA).contents)) present.add(f.toLowerCase());
+
+    // The game's own configs. Translations are big and are never patched here.
+    for (const f of filesIn(GAMEDATA)) {
+      if (!/\.cfg$/i.test(f.path) || /\/Localization\//i.test(f.path)) continue;
+      const nodes = MM.parse(text(contentOf(f.node))).nodes;
+      files.push({ path: f.path, node: f.node, nodes, before: new Map(nodes.map((n) => [n, MM.print({ vals: [], nodes: [n] })])) });
+    }
+
+    // The mods' configs.
+    for (const { path, bytes, nodes } of configs) {
+      const normal = nodes.filter((n) => !MM.isPatch(n));
+      patches.push(...nodes.filter(MM.isPatch));
+      if (!normal.length) continue;
+      if (/\/Localization\//i.test(path)) raw.push([path, bytes]);
+      else files.push({ path: GAMEDATA + path, mod: true, nodes: normal.map((n) => MM.plain(n, present)).filter(Boolean) });
+    }
+
+    const { changed, applied } = MM.run(files, patches, present, (part, patch) => patch.nodes.some(NEEDS_PLUGIN));
+    const print = (n) => MM.print({ vals: [], nodes: [n] });
+    const absent = new Set(); let parts = 0, own = 0;
+    for (const f of files) {
+      if (!f.mod && !changed.has(f)) continue;
+      f.nodes = f.nodes.filter((n) => {
+        if (n.name !== "PART" || !(f.mod || n.patched)) return true;
+        withoutPlugin(n, missing, hidden);
+        // Some packs build on the models of another mod, like ReStock+ on ReStock.
+        const from = n.nodes.filter((c) => c.name === "MODEL").map((c) => (MM.value(c, "model") || "").split("/")[0]).find((m) => m && !present.has(m.toLowerCase()));
+        if (f.mod && from) { absent.add(from); return false; }
+        if (!f.mod && print(n) === f.before.get(n)) return true; // the patch only added plugin features
+        f.write = true;
+        parts++;
+        if (f.mod) own++;
+        return true;
+      });
+      if (f.mod || f.nodes.some((n) => n.patched && n.name !== "PART")) f.write = true;
+    }
+    const out = files.filter((f) => f.write);
+
+    const wanted = wantedBy(out, byBare);
+    for (const path of [...wanted]) for (const t of uses.get(path) || []) wanted.add(t);
+    let count = 0, size = 0;
+    for (const path of wanted) {
+      const asset = assets.get(path);
+      if (!asset) { log("mods: not unzipped:", path); continue; }
+      if (path.endsWith(".mu")) hideInModel(asset.bytes, hidden);
+      raw.push([asset.path, asset.bytes, true]);
+      count++; size += asset.bytes.length;
+    }
+
+    const freed = dropReplaced(blacklist, files);
+    for (const f of out) {
+      const bytes = new TextEncoder().encode(f.nodes.map(print).join(""));
+      if (f.node) setContent(f.node, bytes); else addFile(f.path, bytes);
+    }
+    for (const [path, bytes, asset] of raw) { addFile(GAMEDATA + path, bytes); if (asset) added.push(GAMEDATA + path); }
+    return { names, parts, own, applied, files: count, size, freed, missing: [...missing], absent: [...absent] };
+  }
+
+  // Stock models that a mod replaces only cost memory. Drop one if the mod lists
+  // it and no config uses it any more.
+  function dropReplaced(blacklist, files) {
+    if (!blacklist.length) return 0;
+    const rules = blacklist.map((l) => new RegExp("^" + l.replace(/\.(mu|dds|png|tga|mbm)$/i, "").toLowerCase().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + (l.endsWith("/") ? "" : "$")));
+    const used = new Set();
+    for (const f of files) for (const n of f.nodes) {
+      for (const v of values(n)) for (const one of v.split(",")) { const s = one.trim().replace(/\\/g, "/").toLowerCase(); used.add(s); used.add(bare(s)); }
+      if (n.name === "PART" && !n.nodes.some((c) => c.name === "MODEL")) used.add(folder(f.path).slice(GAMEDATA.length).toLowerCase());
+    }
+    let freed = 0;
+    const stock = filesIn(GAMEDATA + "Squad/").filter((f) => /\.(mu|ktex)$/i.test(f.path)).map((f) => ({ ...f, id: bare(f.path.slice(GAMEDATA.length)) }));
+    const kept = new Map(); // what the models that stay say about their textures
+    for (const f of stock) if (/\.mu$/i.test(f.path) && (used.has(f.id) || used.has(folder(f.id)) || !rules.some((r) => r.test(f.id)))) {
+      kept.set(folder(f.id), (kept.get(folder(f.id)) || "") + new TextDecoder("latin1").decode(contentOf(f.node)).toLowerCase());
+      f.keep = true;
+    }
+    for (const f of stock) {
+      if (f.keep || used.has(f.id) || !rules.some((r) => r.test(f.id))) continue;
+      if (/\.ktex$/i.test(f.path) && (kept.get(folder(f.id)) || "").includes(f.id.slice(folder(f.id).length) + ".")) continue;
+      freed += f.node.usedBytes;
+      delete f.node.parent.contents[f.node.name];
+    }
+    return freed;
+  }
+
+  function forgetAdded() {
+    for (const path of added) { const node = findFile(path); if (node) setContent(node, new Uint8Array(0)); }
+    added.length = 0;
+  }
+
+  // Called when the launcher starts the game. "Run dependencies" are Emscripten's
+  // own way to hold the start until something has loaded.
+  function holdForMods(module) {
+    if (localStorage.getItem("kspwebMods") !== "1") return;
+    module.addRunDependency("kspweb-mods");
+    prepareMods((message) => note(message, 0))
+      .then((ready) => { prepared = ready; })
+      .catch(modsFailed)
+      .finally(() => module.removeRunDependency("kspweb-mods"));
+  }
+  function modsFailed(error) {
+    console.error("[KSPWeb Fixes] mods failed:", error);
+    note("The mods could not be added: " + error.message, 15);
+  }
+
+  let expected = null; // what the game should load, to check that it really did
+  function addPrepared() {
+    if (!prepared) return;
+    const mods = prepared; prepared = null;
+    try {
+      const result = expected = applyMods(mods);
+      log("mods:", result.names.join(", ") + ":", result.applied, "patches,", result.parts, "parts,", result.files, "files,", Math.round(result.size / 1e6), "MB, stock files dropped:", Math.round(result.freed / 1e6), "MB");
+      if (result.missing.length) log("mods: plugin features left out:", result.missing.join(", "));
+      note("Loading " + result.names.join(" and ") + "...", 6);
+    } catch (error) { modsFailed(error); }
+  }
+
+  // The game names every model and part it loads.
+  const loaded = { models: 0, parts: 0 };
+  function countLoaded(line) {
+    if (!expected) return;
+    const m = /^(Load\(Model\):|PartLoader: Compiling Part) '?([^\/']+)\//.exec(line);
+    if (!m || !expected.names.some((n) => n.toLowerCase() === m[2].toLowerCase())) return;
+    if (m[1].startsWith("Load")) loaded.models++; else loaded.parts++;
+  }
+  function reportLoaded() {
+    if (!expected) return;
+    const { names, parts, own, absent } = expected;
+    log("mods: the game loaded", loaded.models, "models and", loaded.parts, "of", own, "new parts");
+    if (!loaded.models) note("The game did not load " + names.join(" and ") + ".", 15);
+    else note(absent.length ? "Some parts were left out. They also need " + absent.join(" and ") + "." : names.join(" and ") + " added: " + parts + " parts.", absent.length ? 12 : 6);
+    expected = null;
+  }
+
+  // --- the "My mods" window in the launcher
+  function el(tag, props = {}, ...children) {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...children);
+    return e;
+  }
+  const megabytes = (n) => Math.max(1, Math.round(n / 1e6)) + " MB";
+
+  async function showMods(message = "") {
+    const old = document.getElementById("kspwebMods");
+    const mods = await listMods().catch(() => null);
+    const change = (mod, key, value) => { mod[key] = value; return saveMod(mod); };
+    const status = el("p", { id: "kspwebModsStatus", textContent: message });
+    status.setAttribute("role", "status");
+    const rows = (mods || []).map((mod) => {
+      const box = el("input", { type: "checkbox", checked: mod.on, onchange: () => change(mod, "on", box.checked) });
+      const size = el("select", { onchange: () => change(mod, "shrink", +size.value) },
+        ...[["Full textures (most memory)", 0], ["Half size textures", 1], ["Quarter size textures", 2]].map(([label, value]) => el("option", { value, textContent: label, selected: mod.shrink === value })));
+      size.setAttribute("aria-label", "Texture size for " + mod.name);
+      const names = Object.keys(mod.groups).sort();
+      return el("li", {},
+        el("div", { className: "kw-row" },
+          el("label", {}, box, el("strong", { textContent: mod.name })), size,
+          el("button", { textContent: "Remove", onclick: async () => { await removeMod(mod.id); showMods(mod.name + " was removed."); } })),
+        names.length > 1 ? el("details", {}, el("summary", { textContent: "Choose part types" }),
+          el("div", { className: "kw-groups" }, ...names.map((name) => {
+            const g = el("input", { type: "checkbox", checked: mod.groups[name], onchange: () => { mod.groups[name] = g.checked; saveMod(mod); } });
+            return el("label", {}, g, name.replace(/([a-z])([A-Z])/g, "$1 $2"));
+          }))) : "",
+        mod.missing.length ? el("details", {}, el("summary", { textContent: "Some features need plugin code and won't work (" + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
+    });
+    const close = () => win.remove();
+    const win = el("div", { id: "kspwebMods", onclick: (e) => { if (e.target === win) close(); }, onkeydown: (e) => { if (e.key === "Escape") close(); } },
+      el("div", { className: "kw-box" },
+        el("h2", { textContent: "My mods" }),
+        !mods ? el("p", { textContent: "This browser is blocking storage, so mods can't be saved here." })
+          : rows.length ? el("ul", {}, ...rows)
+          : el("p", { textContent: "No mods yet. Import the same zip you would download for desktop KSP. Part packs work best. Mods that are mostly plugin code won't work." }),
+        status,
+        el("p", { className: "kw-small", textContent: "Changes count from the next time you press Play. Zips stay in this browser and are not uploaded." }),
+        el("div", { className: "kw-row kw-end" },
+          el("button", { textContent: "Import ZIP...", disabled: !mods, onclick: () => document.getElementById("zipPicker").click() }),
+          el("button", { textContent: "Done", onclick: close }))));
+    win.setAttribute("role", "dialog");
+    win.setAttribute("aria-label", "My mods");
+    if (old) old.remove();
+    document.body.append(win);
+    win.querySelector(".kw-end button:last-child").focus();
+  }
+
+  // The launcher's own "Import ZIP" only pretends to import. Take over its file picker.
+  window.addEventListener("change", async (e) => {
+    if (!e.target || e.target.id !== "zipPicker") return;
+    e.stopImmediatePropagation();
+    const files = [...e.target.files], results = [];
+    e.target.value = "";
+    for (const file of files) {
+      await showMods("Importing " + file.name + " (" + megabytes(file.size) + ")...");
+      try {
+        const mod = await importZip(file);
+        results.push(mod.name + " was imported.");
+      } catch (error) {
+        results.push(file.name + ": " + error.message);
+      }
+    }
+    if (files.length) showMods(results.join(" "));
+  }, true);
+
+  function addModsButton() {
+    const after = document.getElementById("tbFwd");
+    if (!after || document.getElementById("tbMyMods")) return;
+    const button = el("button", { className: "tool", id: "tbMyMods", title: "Import and choose your own mods", onclick: () => showMods() });
+    button.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 8l9-5 9 5v9l-9 5-9-5z" fill="#e3b11c" stroke="#333"/><path d="M3 8l9 5 9-5M12 13v9" fill="none" stroke="#333"/></svg><span class="tool-label">My mods</span>';
+    after.after(button);
+    document.head.append(el("style", { textContent: `
+      #kspwebMods { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #222; }
+      #kspwebMods .kw-box { width: min(600px, 92vw); max-height: 86vh; overflow: auto; box-sizing: border-box; padding: 20px; background: #f0f0f0; border: 1px solid #888; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
+      #kspwebMods h2 { margin: 0 0 12px; font-size: 20px; } #kspwebMods p { margin: 8px 0; font-size: 14px; } #kspwebMods .kw-small { font-size: 13px; color: #555; }
+      #kspwebMods ul { list-style: none; margin: 0; padding: 0; } #kspwebMods li { padding: 12px; margin-bottom: 8px; background: #fff; border: 1px solid #ccc; border-radius: 4px; }
+      #kspwebMods .kw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; } #kspwebMods .kw-row label { flex: 1 1 160px; }
+      #kspwebMods .kw-end { justify-content: flex-end; margin-top: 14px; } #kspwebMods label { display: flex; align-items: center; gap: 7px; font-size: 14px; }
+      #kspwebMods label:before, #kspwebMods label:after { content: none; } #kspwebMods input[type=checkbox] { position: static; opacity: 1; appearance: auto; width: 16px; height: 16px; margin: 0; }
+      #kspwebMods summary { margin-top: 8px; cursor: pointer; font-size: 13px; } #kspwebMods .kw-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; padding: 8px 0 0; }
+      #kspwebMods button, #kspwebMods select { font-size: 14px; min-height: 30px; padding: 2px 12px; } #kspwebModsStatus:empty { display: none; } #kspwebModsStatus { font-weight: 600; }` }));
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", addModsButton);
+  else addModsButton();
+
+  // ---------------------------------------------------------------------------
+  // Talking to the game's own code
+  //
+  // The game was C# before it was compiled, and it still carries a table with the
+  // names of its classes, fields and functions. With that table a script can read
+  // a field or call a function by its C# name, for example
+  //   Game.cls("Orbit").method("SetOrbit", 8)
+  // If a name is not there (a new version of the port), it fails with an error
+  // instead of writing to the wrong place.
+  // ---------------------------------------------------------------------------
+  const Game = (() => {
+    const u32 = (at) => gameModule.HEAPU32[at >>> 2], i32 = (at) => gameModule.HEAP32[at >>> 2];
+    const f32 = (at) => gameModule.HEAPF32[at >>> 2], f64 = (at) => gameModule.HEAPF64[at >>> 3], u8 = (at) => gameModule.HEAPU8[at];
+    const setU32 = (at, v) => { gameModule.HEAPU32[at >>> 2] = v; }, setF64 = (at, v) => { gameModule.HEAPF64[at >>> 3] = v; }, setF32 = (at, v) => { gameModule.HEAPF32[at >>> 2] = v; };
+    const cstr = (at) => { const h = gameModule.HEAPU8, end = h.indexOf(0, at); return text(h.slice(at, Math.min(end, at + 200))); };
+    // Places in the engine's own records (Il2CppClass, FieldInfo, MethodInfo).
+    const CLASS = { name: 8, space: 12, parent: 44, self: 60, fields: 64, methods: 76, statics: 92 };
+    const METHOD = { code: 0, name: 12, owner: 16, params: 46 };
+    let names = null; const classes = new Map();
+
+    function findNames() {
+      const h = gameModule.HEAPU32;
+      for (let i = h.indexOf(0xfab11baf); i >= 0; i = h.indexOf(0xfab11baf, i + 1)) {
+        if (h[i + 1] < 27 || h[i + 1] > 40 || h[i + 2] > 4096) continue;
+        return { from: i * 4 + h[i + 6], to: i * 4 + h[i + 6] + h[i + 7] };
+      }
+      throw new Error("the game's name table was not found");
+    }
+    function namePlace(name) {
+      names = names || findNames();
+      const h = gameModule.HEAPU8, want = [0, ...new TextEncoder().encode(name), 0];
+      for (let i = h.indexOf(want[1], names.from); i >= 0 && i < names.to; i = h.indexOf(want[1], i + 1)) {
+        if (want.every((b, k) => h[i - 1 + k] === b)) return i;
+      }
+      return 0;
+    }
+
+    function cls(name, space = "") {
+      const key = space + "." + name;
+      if (classes.has(key)) return classes.get(key);
+      const at = namePlace(name), h = gameModule.HEAPU32;
+      for (let i = at ? h.indexOf(at) : -1; i >= 0; i = h.indexOf(at, i + 1)) {
+        const c = i * 4 - CLASS.name;
+        if (u32(c + CLASS.self) === c && u32(c + CLASS.space) && cstr(u32(c + CLASS.space)) === space) {
+          const found = wrap(c, name);
+          classes.set(key, found);
+          return found;
+        }
+      }
+      throw new Error("the game has no " + name + " yet");
+    }
+
+    function wrap(at, name) {
+      const fields = new Map();
+      for (let c = at; c; c = u32(c + CLASS.parent)) {
+        for (let f = u32(c + CLASS.fields); f && u32(f + 8) === c; f += 20) { const n = cstr(u32(f)); if (!fields.has(n)) fields.set(n, u32(f + 12)); }
+      }
+      const offset = (field) => { if (!fields.has(field)) throw new Error("no " + name + "." + field); return fields.get(field); };
+      const methods = new Map();
+      const method = (wanted, params) => {
+        const key = wanted + "/" + params;
+        if (methods.has(key)) return methods.get(key);
+        for (let c = at; c; c = u32(c + CLASS.parent)) {
+          for (let m = u32(c + CLASS.methods), info; m && (info = u32(m)) && u32(info + METHOD.owner) === c; m += 4) {
+            if (u8(info + METHOD.params) !== params || cstr(u32(info + METHOD.name)) !== wanted) continue;
+            const code = gameModule.asm.__indirect_function_table.get(u32(info + METHOD.code));
+            const call = (...args) => code(...args, info);
+            methods.set(key, call);
+            return call;
+          }
+        }
+        throw new Error("no " + name + "." + wanted + " with " + params + " values");
+      };
+      return { at, name, fields, offset, method, statics: () => u32(at + CLASS.statics), isOf: (object) => { for (let c = object ? u32(object) : 0; c; c = u32(c + CLASS.parent)) if (c === at) return true; return false; } };
+    }
+    const classOf = (object) => { const c = u32(object); if (!classes.has(c)) classes.set(c, wrap(c, cstr(u32(c + CLASS.name)))); return classes.get(c); };
+    const at = (object, field) => object + classOf(object).offset(field);
+    const stringOf = (s) => (s ? String.fromCharCode(...gameModule.HEAPU16.subarray((s + 12) >>> 1, ((s + 12) >>> 1) + i32(s + 8))) : "");
+    const list = (l) => { const size = i32(at(l, "_size")), items = u32(at(l, "_items")); return Array.from({ length: size }, (_, i) => u32(items + 16 + i * 4)); };
+    const vec = (p) => [f64(p), f64(p + 8), f64(p + 16)];
+    // Values that are bigger than one number travel through the game's stack.
+    function withStack(work) {
+      const top = gameModule.stackSave();
+      try { return work((bytes) => (gameModule.stackAlloc(bytes + 8) + 7) & ~7); } finally { gameModule.stackRestore(top); }
+    }
+    return { cls, classOf, at, u32, i32, u8, f32, f64, setU32, setF32, setF64, stringOf, list, vec, withStack, cstr };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // Planet mover (F8 in the game)
+  //
+  // Land on a planet or moon, aim an engine at the ground and push the whole world.
+  // The rules for thrust and crashes are ported from Celestial Body Mover by Clayel
+  // (MIT license, https://github.com/Clayell/CelestialBodyMover). The original is a
+  // C# plugin, which cannot run in this port, so this calls the same functions of
+  // the game from JavaScript. The original license:
+  //
+  // MIT License
+  //
+  // Copyright (c) 2023, Martin Reverda (Nazfib) for TWP2 Renderer
+  //
+  // Copyright (c) 2026 Clayel
+  //
+  // Permission is hereby granted, free of charge, to any person obtaining a copy
+  // of this software and associated documentation files (the "Software"), to deal
+  // in the Software without restriction, including without limitation the rights
+  // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  // copies of the Software, and to permit persons to whom the Software is
+  // furnished to do so, subject to the following conditions:
+  //
+  // The above copyright notice and this permission notice shall be included in all
+  // copies or substantial portions of the Software.
+  //
+  // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  // SOFTWARE.
+  // ---------------------------------------------------------------------------
+  const PlanetMover = (() => {
+    const { cls, at, u32, i32, u8, f32, f64, setU32, setF32, setF64, stringOf, list, vec, withStack } = Game;
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], len = (a) => Math.sqrt(dot(a, a));
+    const sub = (a, b) => a.map((v, i) => v - b[i]), add = (a, b, k = 1) => a.map((v, i) => v + b[i] * k), times = (a, k) => a.map((v) => v * k);
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const swap = ([x, y, z]) => [x, z, y]; // orbits are kept with y and z the other way round
+    const putVec = (p, v) => v.forEach((n, i) => setF64(p + i * 8, n));
+    const time = () => cls("Planetarium").method("GetUniversalTime", 0)();
+    const flight = () => u32(cls("FlightGlobals").statics() + cls("FlightGlobals").offset("_fetch"));
+
+    const start = new Map(); // body -> its normal orbit and reach
+    let power = 1e15, pushing = false, last = { force: 0, change: 0 };
+
+    // Every planet and moon that has an orbit.
+    function bodies() {
+      const globals = flight();
+      if (!globals) return [];
+      return list(u32(at(globals, "bodies"))).map((body) => {
+        const driver = u32(at(body, "orbitDriver")), orbit = driver && u32(at(driver, "orbit"));
+        return { body, orbit, name: stringOf(u32(at(body, "bodyName"))), radius: f64(at(body, "Radius")), mass: f64(at(body, "Mass")) };
+      }).filter((b) => b.orbit && u32(at(b.orbit, "referenceBody"))).map((b) => {
+        b.parent = u32(at(b.orbit, "referenceBody"));
+        b.parentName = stringOf(u32(at(b.parent, "bodyName")));
+        b.parentRadius = f64(at(b.parent, "Radius"));
+        if (!start.has(b.body)) start.set(b.body, { ...elements(b.orbit), reach: f64(at(b.body, "sphereOfInfluence")), parent: b.parent });
+        b.start = start.get(b.body);
+        return b;
+      });
+    }
+    const PARTS = ["inclination", "eccentricity", "semiMajorAxis", "LAN", "argumentOfPeriapsis", "meanAnomalyAtEpoch", "epoch"];
+    const elements = (orbit) => Object.fromEntries(PARTS.map((k) => [k, f64(at(orbit, k))]));
+
+    function setOrbit(b, e) {
+      if (!PARTS.every((k) => Number.isFinite(e[k]))) throw new Error("that orbit is impossible");
+      cls("Orbit").method("SetOrbit", 8)(b.orbit, ...PARTS.map((k) => e[k]), b.parent);
+      fitReach(b);
+    }
+    // Changes size and shape but leaves the planet where it is along its orbit.
+    function reshape(b, sma, ecc) {
+      const now = time(), old = elements(b.orbit), mu = f64(at(b.parent, "gravParameter")), rate = (a) => Math.sqrt(mu / a ** 3);
+      const angle = old.meanAnomalyAtEpoch + rate(old.semiMajorAxis) * (now - old.epoch);
+      setOrbit(b, { ...old, semiMajorAxis: sma, eccentricity: ecc, meanAnomalyAtEpoch: angle % (2 * Math.PI), epoch: now });
+      moved.add(b.body);
+    }
+    // A moon that comes close must not pull ships off the launch pad, so its gravity
+    // reaches less far. This is the same rule the game uses.
+    function fitReach(b) {
+      const e = elements(b.orbit), closest = Math.max(0, e.semiMajorAxis * (1 - e.eccentricity));
+      setF64(at(b.body, "sphereOfInfluence"), Math.max(Math.min(1, closest / b.start.semiMajorAxis) * b.start.reach, b.radius * 1.1));
+    }
+    const back = (b) => { setOrbit(b, b.start); moved.delete(b.body); };
+
+    // Where the body is and how fast it goes, seen from its parent.
+    const motion = (b, now) => withStack((room) => {
+      const read = (name) => { const out = room(24); cls("Orbit").method(name, 1)(out, b.orbit, now); return vec(out); };
+      return { pos: read("getRelativePositionAtUT"), vel: read("getOrbitalVelocityAtUT") };
+    });
+    function push(b, change) {
+      const now = time(), { pos, vel } = motion(b, now);
+      withStack((room) => {
+        const p = room(24), v = room(24);
+        putVec(p, pos); putVec(v, add(vel, change));
+        cls("Orbit").method("UpdateFromStateVectors", 4)(b.orbit, p, v, b.parent, now);
+      });
+      fitReach(b);
+    }
+
+    // The ship you fly: total thrust in newtons, and whether it can push.
+    function ship() {
+      const globals = flight(), vessel = globals && u32(at(globals, "activeVessel"));
+      if (!vessel || !u32(vessel + 8)) return null;
+      const driver = u32(at(vessel, "orbitDriver")), orbit = driver && u32(at(driver, "orbit")), body = orbit && u32(at(orbit, "referenceBody"));
+      if (!body) return null;
+      return { vessel, body, landed: !!(u8(at(vessel, "Landed")) || u8(at(vessel, "Splashed"))), height: f32(at(vessel, "heightFromTerrain")), up: null };
+    }
+    function thrustOf(vessel) {
+      let total = [0, 0, 0];
+      const engine = cls("ModuleEngines"), transform = cls("Transform", "UnityEngine");
+      withStack((room) => {
+        const out = room(12);
+        for (const part of list(u32(at(vessel, "parts")))) for (const module of list(u32(at(u32(at(part, "modules")), "modules")))) {
+          if (!engine.isOf(module)) continue;
+          const force = f32(at(module, "finalThrust"));
+          if (!(force > 0)) continue;
+          const nozzles = list(u32(at(module, "thrustTransforms"))), shares = u32(at(module, "thrustTransformMultipliers"));
+          nozzles.forEach((nozzle, i) => {
+            transform.method("get_forward", 0)(out, nozzle); // points where the exhaust goes
+            const share = shares && i < i32(at(shares, "_size")) ? f32(u32(at(shares, "_items")) + 16 + i * 4) : 1 / nozzles.length;
+            total = add(total, [f32(out), f32(out + 4), f32(out + 8)], -force * share * 1000);
+          });
+        }
+      });
+      return total;
+    }
+
+    // Runs many times a second while pushing is on.
+    let clock = 0;
+    function step() {
+      const now = time(), dt = now - clock;
+      clock = now;
+      last = { force: 0, change: last.change, why: "" };
+      if (!(dt > 0) || dt > 5) return;
+      const s = ship();
+      if (!s) { last.why = "Fly a ship to push with."; return; }
+      const b = bodies().find((x) => x.body === s.body);
+      if (!b) { last.why = "The Sun can't be moved."; return; }
+      if (!s.landed && s.height > 200) { last.why = "Land on " + b.name + " first, or hover close to the ground."; return; }
+      const thrust = thrustOf(s.vessel), force = len(thrust);
+      if (force < 1) { last.why = "Now fire an engine that points at the ground."; return; }
+      const fromShip = sub(vec(at(b.body, "_position")), vec(at(s.vessel, "CoMD"))), away = times(fromShip, 1 / len(fromShip));
+      // Either the exhaust hits the ground, or the ship leans on it nose down. Both push the planet away from the ship.
+      let line = times(thrust, 1 / force), aim = dot(line, away);
+      if (aim < 0) { line = times(line, -1); aim = -aim; }
+      if (aim < 0.1) { last.why = "Tilt your engine more towards the ground."; return; }
+      const change = times(line, ((force * aim) / b.mass) * power * dt);
+      push(b, swap(change));
+      moved.add(b.body);
+      last = { force: force * aim, change: last.change + len(change), body: b, why: "" };
+    }
+    function setPushing(on) { pushing = on; clock = time(); held = null; last = { force: 0, change: 0, why: "" }; }
+
+    // Keeps the ship where it is on the ground, or a strong engine would just fly off.
+    let hold = true, held = null;
+    function holdShip() {
+      const s = pushing && hold && ship();
+      if (!s || (!s.landed && s.height > 200) || u8(at(s.vessel, "packed"))) { held = null; return; }
+      if (!held || held.vessel !== s.vessel || held.body !== s.body) {
+        held = { vessel: s.vessel, body: s.body, place: ["latitude", "longitude", "altitude"].map((k) => f64(at(s.vessel, k))) };
+      }
+      withStack((room) => {
+        const spot = room(24), still = room(24);
+        cls("CelestialBody").method("GetWorldSurfacePosition", 3)(spot, s.body, ...held.place);
+        putVec(still, [0, 0, 0]);
+        cls("Vessel").method("SetWorldVelocity", 1)(s.vessel, still);
+        cls("Vessel").method("SetPosition", 2)(s.vessel, spot, 1);
+      });
+    }
+
+    // Planets that were moved can hit something. Looks back over the time that
+    // passed, because with time warp a lot can happen between two looks.
+    const moved = new Set(), gone = new Set();
+    let looked = 0;
+    function findCrash() {
+      const now = time(), from = looked;
+      looked = now;
+      if (!moved.size || !(now > from)) return null;
+      const all = bodies().filter((b) => !gone.has(b.body));
+      for (const b of all) {
+        if (!moved.has(b.body)) continue;
+        const e = elements(b.orbit), low = Math.abs(e.semiMajorAxis) * Math.abs(1 - e.eccentricity);
+        const others = all.filter((o) => o !== b && o.parent === b.parent && (moved.has(o.body) ? o.body < b.body : true));
+        const steps = Math.min(400, Math.max(1, Math.ceil((now - from) / 5)));
+        for (let i = 1; i <= steps; i++) {
+          const t = from + ((now - from) * i) / steps, pos = motion(b, t).pos;
+          if (low < b.radius + b.parentRadius && len(pos) < b.radius + b.parentRadius) return { b, time: t, into: b.parent, intoName: b.parentName, intoRadius: b.parentRadius, from: times(pos, 1 / len(pos)) };
+          for (const o of others) {
+            const gap = sub(pos, motion(o, t).pos), d = len(gap);
+            if (d < b.radius + o.radius) return { b, time: t, into: o.body, intoName: o.name, intoRadius: o.radius, from: times(gap, 1 / d), other: o };
+          }
+        }
+      }
+      return null;
+    }
+    // Seconds until it hits its parent, or null.
+    function crashIn(b) {
+      const e = elements(b.orbit), reach = b.radius + b.parentRadius, now = time(), period = f64(at(b.orbit, "period"));
+      if (e.semiMajorAxis * (1 - e.eccentricity) > reach || !(period > 0) || !Number.isFinite(period)) return null;
+      for (let i = 1; i <= 2000; i++) if (len(motion(b, now + (period * i) / 2000).pos) < reach) return (period * i) / 2000;
+      return null;
+    }
+
+    // Takes a planet out of the game (or back in): its picture, its orbit line and its gravity.
+    function show(b, visible) {
+      const driver = u32(at(b.body, "orbitDriver")), line = u32(at(driver, "Renderer")), saved = b.start;
+      cls("GameObject", "UnityEngine").method("SetActive", 1)(u32(at(b.body, "scaledBody")), visible ? 1 : 0);
+      if (line) for (const k of ["drawMode", "drawIcons"]) {
+        if (saved[k] === undefined) saved[k] = u32(at(line, k));
+        setU32(at(line, k), visible ? saved[k] : 0);
+      }
+      if (visible) { gone.delete(b.body); back(b); }
+      else { gone.add(b.body); back(b); setF64(at(b.body, "sphereOfInfluence"), 1); }
+      moved.delete(b.body);
+    }
+    function blowUpShip(vessel) {
+      cls("Vessel").method("MurderCrew", 0)(vessel);
+      for (const part of list(u32(at(vessel, "parts"))).reverse()) cls("Part").method("explode", 0)(part);
+    }
+
+    return { bodies, elements, reshape, back, push, motion, ship, thrustOf, step, setPushing, holdShip, findCrash, crashIn, show, blowUpShip, gone, moved, time, vec: { dot, len, sub, add, times, cross, swap },
+      get hold() { return hold; }, set hold(v) { hold = v; held = null; },
+      get pushing() { return pushing; }, get power() { return power; }, set power(v) { power = v; }, get last() { return last; } };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // What it looks like when a planet or moon hits something
+  //
+  // The moon is replaced by pieces of itself: real objects in the game's far-away
+  // space, with the moon's own surface on them. The flash, the fireball and the
+  // shock wave are drawn on a see-through picture on top of the game.
+  // ---------------------------------------------------------------------------
+  const Boom = (() => {
+    const { cls, at, u32, u8, f32, setU32, setF32, withStack } = Game, E = "UnityEngine";
+    const GO = (m, n) => cls("GameObject", E).method(m, n), TR = (m, n) => cls("Transform", E).method(m, n), RE = (m, n) => cls("Renderer", E).method(m, n);
+    const SCALE = 6000; // metres in one unit of far-away space
+    const put3 = (p, v) => { v.forEach((n, i) => setF32(p + i * 4, n)); return p; };
+    const get3 = (work) => withStack((room) => { const out = room(12); work(out); return [f32(out), f32(out + 4), f32(out + 8)]; });
+    const placeOf = (transform) => get3((out) => TR("get_position", 0)(out, transform));
+    const transformOf = (object) => GO("get_transform", 0)(object);
+    const keep = (object) => { cls("GCHandle", "System.Runtime.InteropServices").method("Alloc", 1)(object); return object; }; // or the game throws it away
+    function string(s) {
+      const made = cls("String", "System").method("FastAllocateString", 1)(s.length);
+      for (let i = 0; i < s.length; i++) gameModule.HEAPU16[((made + 12) >>> 1) + i] = s.charCodeAt(i);
+      return made;
+    }
+    const part = (object, type) => GO("GetComponentByName", 1)(object, string(type));
+    const random = (a, b) => a + Math.random() * (b - a);
+    const direction = () => { const z = random(-1, 1), a = random(0, 2 * Math.PI), r = Math.sqrt(1 - z * z); return [r * Math.cos(a), r * Math.sin(a), z]; };
+
+    function makePieces(scaledBody, radius, count) {
+      const skin = part(scaledBody, "MeshRenderer"), fader = part(scaledBody, "ScaledSpaceFader"), layer = 10, pieces = [];
+      let material = 0;
+      for (let i = 0; i < count; i++) {
+        const object = keep(GO("CreatePrimitive", 1)(0)), transform = keep(transformOf(object)), look = part(object, "MeshRenderer");
+        GO("set_layer", 1)(object, layer);
+        if (!material && skin) {
+          RE("set_sharedMaterial", 1)(look, RE("get_sharedMaterial", 0)(skin));
+          material = keep(RE("get_material", 0)(look)); // a copy, because the game fades the original when you are close
+          if (fader) cls("Material", E).method("SetFloat", 2)(material, u32(at(fader, "floatName")), 1);
+        } else if (material) RE("set_sharedMaterial", 1)(look, material);
+        const big = i < 5 ? random(0.5, 0.8) : random(0.08, 0.35), size = [1, random(0.55, 0.95), random(0.6, 1)].map((k) => (k * big * radius) / SCALE);
+        withStack((room) => {
+          TR("set_localScale", 1)(transform, put3(room(12), size));
+          const q = room(16), d = direction(), a = random(0, Math.PI);
+          put3(q, d.map((v) => v * Math.sin(a))); setF32(q + 12, Math.cos(a));
+          TR("set_rotation", 1)(transform, q);
+        });
+        pieces.push({ object, transform, size });
+      }
+      return pieces;
+    }
+
+    function camera() {
+      const cam = cls("PlanetariumCamera").method("get_Camera", 0)();
+      return cam && {
+        see: (v) => withStack((room) => { const out = room(12); cls("Camera", E).method("WorldToScreenPoint", 1)(out, cam, put3(room(12), v)); return [f32(out), f32(out + 4), f32(out + 8)]; }),
+        angle: cls("Camera", E).method("get_fieldOfView", 0)(cam),
+      };
+    }
+
+    function rumble() {
+      try {
+        const audio = new AudioContext(), length = 6 * audio.sampleRate, buffer = audio.createBuffer(1, length, audio.sampleRate), data = buffer.getChannelData(0);
+        let low = 0;
+        for (let i = 0; i < length; i++) { low += (Math.random() * 2 - 1 - low) * 0.02; data[i] = low * 6 * Math.exp((-3.2 * i) / length) * Math.min(1, i / 800); }
+        const source = audio.createBufferSource(), loud = audio.createGain();
+        source.buffer = buffer; loud.gain.value = 0.5;
+        source.connect(loud).connect(audio.destination);
+        source.start(); source.onended = () => audio.close();
+      } catch (_) { /* no sound is fine */ }
+    }
+
+    // from: direction from the other planet to the one that hits it, in the game's world directions.
+    function start({ scaledBody, radius, into, intoRadius, from }) {
+      const pieces = makePieces(scaledBody, radius, 46), host = transformOf(u32(at(into, "scaledBody")));
+      const touch = from.map((v) => (v * intoRadius) / SCALE), size = radius / SCALE;
+      for (const p of pieces) {
+        const d = direction(), out = d[0] * from[0] + d[1] * from[1] + d[2] * from[2];
+        if (out < 0) d.forEach((_, i) => { d[i] -= 2 * out * from[i]; }); // everything flies away from the ground
+        p.at = touch.map((v, i) => v + from[i] * size * 0.6 + d[i] * size * random(0.1, 0.7));
+        p.speed = d.map((v, i) => (v * 0.8 + from[i] * 0.5) * size * random(0.25, 1.1));
+      }
+      const canvas = document.querySelector("canvas"), sky = document.createElement("canvas"), draw = sky.getContext("2d");
+      sky.id = "kspwebBoom";
+      sky.style.cssText = "position:fixed;inset:0;width:100%;height:100%;z-index:2500;pointer-events:none;mix-blend-mode:screen";
+      document.body.append(sky);
+      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!calm && canvas.animate) canvas.animate(Array.from({ length: 24 }, (_, i) => ({ transform: `translate(${random(-1, 1) * (24 - i) * 0.7}px,${random(-1, 1) * (24 - i) * 0.7}px)` })), { duration: 2200 });
+      rumble();
+      const begun = performance.now(), LONG = 40;
+      let before = begun;
+      (function frame() {
+        const now = performance.now(), t = (now - begun) / 1000, dt = Math.min(0.2, (now - before) / 1000);
+        before = now;
+        try {
+          const home = placeOf(host);
+          for (const p of pieces) {
+            p.at = p.at.map((v, i) => v + p.speed[i] * dt);
+            const shrink = t > LONG - 8 ? Math.max(0.001, (LONG - t) / 8) : 1;
+            withStack((room) => {
+              TR("set_position", 1)(p.transform, put3(room(12), p.at.map((v, i) => v + home[i])));
+              if (shrink < 1) TR("set_localScale", 1)(p.transform, put3(room(12), p.size.map((v) => v * shrink)));
+            });
+          }
+          paint(t, home);
+        } catch (error) { console.error("[KSPWeb Fixes] explosion:", error); return end(); }
+        if (t < LONG) requestAnimationFrame(frame); else end();
+      })();
+      function end() {
+        sky.remove();
+        for (const p of pieces) try { cls("Object", E).method("Destroy", 1)(p.object); } catch (_) { /* already gone */ }
+      }
+      function paint(t, home) {
+        const w = (sky.width = innerWidth), h = (sky.height = innerHeight), box = canvas.getBoundingClientRect(), scale = box.width / canvas.width, cam = camera();
+        const flash = calm ? 0 : Math.max(0, 1 - t / 1.4) ** 2;
+        if (flash > 0) { draw.fillStyle = `rgba(255,246,225,${flash})`; draw.fillRect(0, 0, w, h); }
+        if (!cam) return;
+        const spot = cam.see(touch.map((v, i) => v + home[i]));
+        if (spot[2] <= 0) return;
+        const x = box.left + spot[0] * scale, y = box.bottom - spot[1] * scale;
+        const pixels = box.height / (2 * spot[2] * Math.tan((cam.angle * Math.PI) / 360)); // for one unit at that distance
+        const ball = Math.max(14, size * pixels) * (1.2 + 2.6 * (1 - Math.exp(-t / 3))), heat = Math.max(0, 1 - t / 18);
+        if (heat > 0) {
+          const g = draw.createRadialGradient(x, y, 0, x, y, ball * 1.6);
+          g.addColorStop(0, `rgba(255,250,230,${heat})`); g.addColorStop(0.25, `rgba(255,205,110,${0.9 * heat})`);
+          g.addColorStop(0.55, `rgba(255,110,30,${0.55 * heat})`); g.addColorStop(1, "rgba(120,20,0,0)");
+          draw.fillStyle = g; draw.beginPath(); draw.arc(x, y, ball * 1.6, 0, 7); draw.fill();
+        }
+        const ring = Math.max(14, size * pixels) * (1 + t * 1.5), thin = Math.max(0, 1 - t / 7);
+        if (thin > 0) for (const [wide, light] of [[14, 0.18], [5, 0.45], [1.5, 0.9]]) {
+          draw.strokeStyle = `rgba(170,215,255,${light * thin})`; draw.lineWidth = wide * (0.5 + thin);
+          draw.beginPath(); draw.ellipse(x, y, ring, ring * 0.42, -0.35, 0, 7); draw.stroke();
+        }
+      }
+    }
+    return { start };
+  })();
+
+  // --- the F8 window
+  const POWERS = [["Real life (good luck)", 1], ["Strong", 1e14], ["Silly", 1e15], ["Ludicrous", 1e16]];
+  const distanceText = (m) => (Math.abs(m) >= 1e9 ? (m / 1e9).toFixed(2) + " million km" : Math.round(m / 1000).toLocaleString("en") + " km");
+  const speedText = (v) => (v >= 1 ? v.toFixed(1) + " m/s" : v >= 0.001 ? (v * 1000).toFixed(1) + " mm/s" : v > 0 ? v.toExponential(1) + " m/s" : "0 m/s");
+  function timeText(s) {
+    const days = s / 21600; // Kerbin days
+    return days >= 852 ? (days / 426).toFixed(1) + " years" : days >= 2 ? days.toFixed(1) + " days" : s >= 5400 ? (s / 3600).toFixed(1) + " hours" : Math.max(1, Math.round(s / 60)) + " min";
+  }
+
+  let planetWindow = null, planetLoop = 0;
+  function crashNow(hit) {
+    const { b } = hit, ship = PlanetMover.ship(), onIt = ship && ship.body === b.body && (ship.landed || ship.height < 50000);
+    try { cls3("TimeWarp", "SetRate")(0, 1, 0); } catch (_) { /* no time warp to stop */ }
+    PlanetMover.setPushing(false);
+    Boom.start({ scaledBody: Game.u32(Game.at(b.body, "scaledBody")), radius: b.radius, into: hit.into, intoRadius: hit.intoRadius, from: PlanetMover.vec.swap(hit.from) });
+    if (onIt) PlanetMover.blowUpShip(ship.vessel);
+    PlanetMover.show(b, false);
+    log(b.name, "hit", hit.intoName);
+    note(b.name + " hit " + hit.intoName + "!" + (onIt ? " Your ship was on it." : "") + " Press F8 to bring it back.", 12);
+    if (planetWindow) planetWindow.refresh();
+  }
+  const cls3 = (name, method) => Game.cls(name).method(method, 3);
+
+  // Pushing and crashes work with the window closed too, once something has moved.
+  function runPlanets() {
+    if (planetLoop) return;
+    let count = 0, errors = 0;
+    planetLoop = setInterval(() => {
+      try {
+        if (PlanetMover.pushing) { PlanetMover.step(); PlanetMover.holdShip(); }
+        const hit = PlanetMover.findCrash();
+        if (hit) crashNow(hit);
+        if (planetWindow && ++count % 6 === 0) planetWindow.refresh();
+        errors = 0;
+      } catch (error) {
+        if (++errors < 20) return; // happens for a moment while a scene loads
+        clearInterval(planetLoop);
+        planetLoop = 0;
+        console.error("[KSPWeb Fixes] planet mover:", error);
+        note("The planet mover stopped: " + error.message + ".");
+      }
+    }, 50);
+  }
+
+  function togglePlanets() {
+    if (planetWindow) { planetWindow.remove(); planetWindow = null; return; }
+    let all;
+    try { all = PlanetMover.bodies(); } catch (error) { console.error("[KSPWeb Fixes] planet mover:", error); return note("The planet mover doesn't work here: " + error.message + "."); }
+    if (!all.length) return note("Load a save first, then press F8.");
+    const ship = PlanetMover.ship(), under = ship && all.find((b) => b.body === ship.body);
+    let name = under ? under.name : "Mun";
+    const pick = () => PlanetMover.bodies().find((b) => b.name === name);
+    const say = (words) => { status.textContent = words; };
+    const guard = (work) => () => { try { work(); refresh(); } catch (error) { say("That did not work: " + error.message + "."); } };
+
+    const status = el("p", { className: "kw-status" }), facts = el("dl"), pushed = el("p", { className: "kw-status" });
+    status.setAttribute("role", "status");
+    const select = el("select", { onchange: guard(() => { name = select.value; say(""); }) }, ...all.map((b) => el("option", { value: b.name, textContent: b.name, selected: b.name === name })));
+    const power = el("select", { onchange: () => { PlanetMover.power = +power.value; } }, ...POWERS.map(([label, value]) => el("option", { value, textContent: label, selected: PlanetMover.power === value })));
+    const hold = el("input", { type: "checkbox", checked: PlanetMover.hold, onchange: () => { PlanetMover.hold = hold.checked; } });
+    const push = el("button", { className: "kw-main", onclick: guard(() => {
+      PlanetMover.setPushing(!PlanetMover.pushing);
+      const s = PlanetMover.ship(), b = s && PlanetMover.bodies().find((x) => x.body === s.body);
+      if (b) select.value = name = b.name;
+    }) });
+    const size = el("input", { type: "range", min: -3, max: 1.5, step: 0.01 }), shape = el("input", { type: "range", min: 0, max: 0.95, step: 0.01 });
+    size.oninput = shape.oninput = guard(() => { const b = pick(); PlanetMover.reshape(b, b.start.semiMajorAxis * 2 ** size.value, +shape.value); });
+    const drop = el("button", { onclick: guard(() => {
+      const b = pick(), e = PlanetMover.elements(b.orbit), far = e.semiMajorAxis * (1 + e.eccentricity), low = b.parentRadius * 0.3;
+      PlanetMover.reshape(b, (far + low) / 2, (far - low) / (far + low));
+      say(b.name + " is falling. Speed up time to watch it arrive.");
+    }) });
+    const back = el("button", { onclick: guard(() => { const b = pick(); if (PlanetMover.gone.has(b.body)) PlanetMover.show(b, true); else PlanetMover.back(b); say(b.name + " is back where it belongs."); }) });
+
+    function refresh() {
+      const b = pick(), lost = PlanetMover.gone.has(b.body), e = PlanetMover.elements(b.orbit), last = PlanetMover.last;
+      const near = e.semiMajorAxis * (1 - e.eccentricity) - b.parentRadius - b.radius, far = e.semiMajorAxis * (1 + e.eccentricity) - b.parentRadius - b.radius;
+      const hits = !lost && near < 0 ? PlanetMover.crashIn(b) : null, period = Game.f64(Game.at(b.orbit, "period"));
+      const rows = lost ? [["Status", "in pieces"]] : [["Closest to " + b.parentName, near > 0 ? distanceText(near) : "hits it"], ["Farthest", e.eccentricity < 1 ? distanceText(far) : "leaves"], hits ? ["Crash in", timeText(hits)] : ["One orbit takes", Number.isFinite(period) && period > 0 ? timeText(period) : "no way back"]];
+      if (PlanetMover.pushing) rows.push(["Engine force", Math.round(last.force / 1000).toLocaleString("en") + " kN"], ["Pushed so far", speedText(last.change)]);
+      facts.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]));
+      push.textContent = PlanetMover.pushing ? "Stop pushing" : "Push with my engines";
+      push.setAttribute("aria-pressed", PlanetMover.pushing);
+      pushed.textContent = PlanetMover.pushing ? last.why || "" : "";
+      for (const x of [size, shape, drop]) x.disabled = lost;
+      if (document.activeElement !== size) size.value = Math.log2(Math.abs(e.semiMajorAxis) / b.start.semiMajorAxis);
+      if (document.activeElement !== shape) shape.value = e.eccentricity;
+      drop.textContent = "Drop it on " + b.parentName;
+      back.textContent = lost ? "Rebuild " + b.name : "Put it back";
+    }
+
+    const win = el("div", { id: "kspwebPlanets" }, el("h2", { textContent: "Planet mover" }),
+      el("p", { textContent: "Land on a planet or moon, point an engine at the ground, and fire." }),
+      push, pushed,
+      el("label", {}, "Engine power", power), el("label", { className: "kw-check" }, hold, "Hold my ship still"),
+      el("label", {}, "Planet or moon", select), facts, status,
+      el("details", {}, el("summary", { textContent: "Move it without engines" }), el("label", {}, "Distance", size), el("label", {}, "Squash the orbit", shape), el("div", { className: "kw-buttons" }, drop)),
+      el("div", { className: "kw-buttons" }, back, el("button", { textContent: "Close (F8)", onclick: togglePlanets })),
+      el("p", { className: "kw-small", textContent: "Everything is back to normal after you reload the page. Save before you break things. Based on Celestial Body Mover by Clayel." }));
+    win.setAttribute("role", "dialog");
+    win.setAttribute("aria-label", "Planet mover");
+    // Keep clicks and keys in this window away from the game.
+    for (const type of ["mousedown", "mouseup", "click", "wheel", "keydown", "keyup", "keypress"]) win.addEventListener(type, (e) => { if (e.key !== "F8") e.stopPropagation(); });
+    win.append(el("style", { textContent: `
+      #kspwebPlanets { position: fixed; top: 60px; left: 60px; z-index: 3000; width: 310px; max-width: calc(100vw - 32px); max-height: calc(100vh - 80px); overflow: auto; box-sizing: border-box; padding: 16px; background: rgba(38,38,44,.96); color: #ececec; border: 1px solid #55555f; border-radius: 6px; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+      #kspwebPlanets h2 { margin: 0 0 6px; font-size: 18px; color: #ffb400; } #kspwebPlanets p { margin: 0 0 10px; font-size: 14px; } #kspwebPlanets label { display: block; margin: 10px 0; }
+      #kspwebPlanets select, #kspwebPlanets input[type=range] { display: block; width: 100%; margin: 4px 0 0; accent-color: #ffb400; } #kspwebPlanets select { padding: 6px; font-size: 14px; background: #1c1c21; color: #fff; border: 1px solid #55555f; border-radius: 4px; }
+      #kspwebPlanets .kw-check { display: flex; align-items: center; gap: 8px; } #kspwebPlanets input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: #ffb400; }
+      #kspwebPlanets dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 10px 0; } #kspwebPlanets dt { color: #b9b9c2; } #kspwebPlanets dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      #kspwebPlanets button { min-height: 34px; padding: 4px 12px; font-size: 14px; background: #3d3d47; color: #fff; border: 1px solid #6c6c78; border-radius: 4px; cursor: pointer; } #kspwebPlanets .kw-main { width: 100%; background: #ffb400; border-color: #ffb400; color: #1c1c21; font-weight: 600; } #kspwebPlanets .kw-main[aria-pressed=true] { background: #e5532d; border-color: #e5532d; color: #fff; }
+      #kspwebPlanets button:disabled { opacity: .5; } #kspwebPlanets .kw-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; } #kspwebPlanets summary { cursor: pointer; }
+      #kspwebPlanets .kw-small { font-size: 13px; color: #b9b9c2; margin: 0; } #kspwebPlanets .kw-status { margin: 8px 0; color: #ffd257; } #kspwebPlanets .kw-status:empty { display: none; }` }));
+    win.refresh = refresh;
+    document.body.append(win);
+    planetWindow = win;
+    guard(() => {})();
+    push.focus();
+    runPlanets();
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "F8" || !gameModule || e.repeat) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    togglePlanets();
+  }, true);
 
   log("loaded");
 })();
