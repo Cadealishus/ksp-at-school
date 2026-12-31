@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KSPWeb Fixes</title>
+<meta name="description" content="A free userscript that fixes bugs in the browser version of Kerbal Space Program: white VAB, invisible water, double fuel, missing drag and more.">
+<meta property="og:title" content="KSPWeb Fixes">
+<meta property="og:description" content="Bug fixes for the browser version of Kerbal Space Program.">
+<meta property="og:image" content="https://cadealishus.github.io/ksp-at-school/img/vab-after.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23e3b11c'/%3E%3Cpath d='M16 4c5 5 6 10 6 15H10c0-5 1-10 6-15zM10 21h12l3 6H7z' fill='%23202326'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: Barlow; font-weight: 400; font-display: swap; src: url(fonts/barlow-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: Barlow; font-weight: 600; font-display: swap; src: url(fonts/barlow-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 700; font-display: swap; src: url(fonts/barlow-condensed-latin-700-normal.woff2) format("woff2"); }
+
+/* Colours come from the VAB floor: bare concrete, yellow paint, dark steel. */
+:root {
+  color-scheme: light dark;
+  --concrete: #d3d4d0; --slab: #e2e3df; --seam: #b3b5b0;
+  --ink: #202326; --soft: #494e52; --paint: #e3b11c; --on-paint: #202326;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --concrete: #25282b; --slab: #2f3337; --seam: #474c51; --ink: #eceae3; --soft: #b7b9b6; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--concrete); color: var(--ink); font: 400 1.0625rem/1.6 Barlow, system-ui, sans-serif; }
+main, footer { max-width: 68rem; margin: 0 auto; padding: 0 clamp(1.125rem, 4vw, 2.5rem); }
+h1, h2 { font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-weight: 700; line-height: 1; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.75rem, 8vw, 5.25rem); max-width: 13ch; }
+h2 { font-size: clamp(1.9rem, 4vw, 2.6rem); margin-bottom: 1.25rem; }
+p { margin: 0 0 1rem; max-width: 62ch; }
+a { color: inherit; text-underline-offset: .18em; text-decoration-thickness: 2px; text-decoration-color: var(--paint); }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+
+.top { display: grid; gap: 1.75rem 3rem; padding: clamp(2.5rem, 7vw, 5rem) 0 2.25rem; }
+.top p { font-size: 1.1875rem; margin: 0; }
+.get { display: flex; flex-direction: column; gap: 1.1rem; align-items: flex-start; }
+@media (min-width: 52rem) { .top { grid-template-columns: 1.35fr 1fr; align-items: end; } }
+.button { display: inline-block; background: var(--paint); color: var(--on-paint); font-weight: 600; font-size: 1.1875rem; line-height: 1.2; padding: .95rem 1.5rem; border-radius: 4px; text-decoration: none; }
+.button:hover { background: #f2c233; }
+.button:active { transform: translateY(1px); }
+.small { font-size: .9375rem !important; color: var(--soft); }
+
+.compare { position: relative; margin: 0; overflow: hidden; border-radius: 4px; background: var(--slab); --cut: 50%; }
+.compare img { display: block; width: 100%; height: auto; }
+.compare .before { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--cut)) 0 0); }
+.compare .line { position: absolute; inset: 0 auto 0 var(--cut); width: 6px; margin-left: -3px; background: var(--paint); pointer-events: none; }
+.compare .line::after { content: ""; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; border-radius: 50%; background: var(--paint) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44' fill='none' stroke='%23202326' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M17 15l-7 7 7 7M27 15l7 7-7 7'/%3E%3C/svg%3E"); }
+.compare input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; touch-action: pan-y; }
+.compare:focus-within { outline: 3px solid var(--ink); outline-offset: 3px; }
+.compare .tag { position: absolute; top: .75rem; padding: .2rem .6rem; border-radius: 3px; background: #202326; color: #fff; font-weight: 600; font-size: .9375rem; pointer-events: none; }
+.tag.l { left: .75rem; } .tag.r { right: .75rem; }
+figcaption, .cap { font-size: .9375rem; color: var(--soft); margin: .6rem 0 0; }
+
+section { padding-top: clamp(3rem, 8vw, 5.5rem); }
+.fixes { display: grid; margin: 0; }
+.fixes div { display: grid; gap: .15rem 2rem; padding: 1rem 0; border-top: 1px solid var(--seam); }
+.fixes div:last-child { border-bottom: 1px solid var(--seam); }
+dt { font-weight: 600; font-size: 1.1875rem; line-height: 1.35; }
+dd { margin: 0; max-width: 62ch; }
+@media (min-width: 46rem) { .fixes div { grid-template-columns: 15rem 1fr; } }
+
+.pad { background: var(--slab); border-left: 12px solid var(--paint); border-radius: 0 4px 4px 0; padding: clamp(1.25rem, 4vw, 2.5rem); }
+ol { margin: 0 0 1.5rem; padding-left: 1.4rem; display: grid; gap: 1rem; max-width: 62ch; }
+ol li::marker { font-weight: 600; }
+ul { margin: 0; padding-left: 1.2rem; display: grid; gap: .6rem; max-width: 62ch; }
+footer { padding-top: 3.5rem; padding-bottom: 3rem; }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>Bug fixes for KSP in your browser</h1>
+    <div class="get">
+      <p>One small script for the <a href="https://ksp.ishotupa.school/ksp/">browser port of Kerbal Space Program</a>. The VAB gets its walls back, fuel stops doubling, and air slows you down again.</p>
+      <a class="button" href="kspweb-fixes.user.js">Install the script</a>
+      <p class="small">Free, version <span id="version">0.3.0</span>. Needs <a href="#install">Tampermonkey</a>.</p>
+    </div>
+  </header>
+
+  <figure class="compare">
+    <img src="img/vab-after.jpg" width="1014" height="536" alt="With the script: the VAB shows its floor markings, scaffolding and floodlights.">
+    <img class="before" src="img/vab-before.jpg" width="1014" height="536" alt="Without the script: the inside of the VAB is solid white.">
+    <span class="tag l">Without</span><span class="tag r">With</span>
+    <span class="line"></span>
+    <input type="range" min="0" max="100" value="50" aria-label="Slide to compare the VAB without and with the script">
+  </figure>
+  <p class="cap">Drag the line. This is the same spot in the same VAB.</p>
+
+  <section>
+    <h2>What it fixes</h2>
+    <dl class="fixes">
+      <div><dt>White VAB</dt><dd>The building was drowned in fog and fake light. Now you can see it.</dd></div>
+      <div><dt>No drag</dt><dd>429 part shapes had bad data. In the same 5 km drop, a Mk3 Cockpit used to pass 270 m/s and keep speeding up. Now it tops out around 134 m/s.</dd></div>
+      <div><dt>Double fuel</dt><dd>Every part held each resource twice. Now it holds it once. Old saves are cleaned up the next time you save.</dd></div>
+      <div><dt>Invisible water</dt><dd>The sea had no surface, so you were looking at the sea floor. The surface is back.</dd></div>
+      <div><dt>Right-click menus</dt><dd>At low frame rates, right-clicking a part did nothing. Now its menu opens, in the VAB and in flight.</dd></div>
+      <div><dt>F5 and other keys</dt><dd>F5 quicksaves instead of reloading the page. Hold F9 for about a second to load.</dd></div>
+      <div><dt>Text boxes</dt><dd>Ctrl+click a text box (Cmd+click on a Mac) to type in it, then press Enter.</dd></div>
+      <div><dt>Mod toggles</dt><dd>Mods you turn off in the launcher stay off. kOS always stays on, because the main menu breaks without it.</dd></div>
+      <div><dt>Closing the tab by accident</dt><dd>The browser asks first while the game is running.</dd></div>
+    </dl>
+  </section>
+
+  <section>
+    <h2>The water, before and after</h2>
+    <figure class="compare">
+      <img src="img/water-after.jpg" width="1236" height="362" loading="lazy" alt="With the script: a dark, flat sea with a curved horizon.">
+      <img class="before" src="img/water-before.jpg" width="1236" height="362" loading="lazy" alt="Without the script: a bumpy blue sea floor and no water surface.">
+      <span class="tag l">Without</span><span class="tag r">With</span>
+      <span class="line"></span>
+      <input type="range" min="0" max="100" value="50" aria-label="Slide to compare the sea without and with the script">
+    </figure>
+    <p class="cap">Those bumps on the left are the bottom of the ocean.</p>
+  </section>
+
+  <section id="install">
+    <div class="pad">
+      <h2>Install it</h2>
+      <ol>
+        <li><strong>Back up your saves.</strong> In a flight, press Esc, then Load Save, then Export.</li>
+        <li><strong>Add <a href="https://www.tampermonkey.net/">Tampermonkey</a> to your browser.</strong> In Chrome, also open its extension settings and turn on “Allow User Scripts”.</li>
+        <li><strong>Press the button below</strong> and confirm in the tab that opens. Then reload the game.</li>
+      </ol>
+      <a class="button" href="kspweb-fixes.user.js">Install the script</a>
+      <p class="small" style="margin:1.1rem 0 0">See a page full of code instead? Tampermonkey isn’t running yet, so go back to step 2. To turn the fixes off, switch the script off in Tampermonkey and reload.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Good to know</h2>
+    <ul>
+      <li>Rockets that relied on double fuel and thin air will feel weaker.</li>
+      <li>Procedural fairings probably still have the wrong drag.</li>
+      <li>The water is dark and plain, with few waves.</li>
+      <li>Loading may take a little longer, because the script patches the game each time it starts.</li>
+      <li>If the port gets an update, some fixes may switch themselves off until this script is updated too.</li>
+    </ul>
+  </section>
+</main>
+<footer>
+  <p class="small">Unofficial fan project, not connected to the makers of Kerbal Space Program or to the browser port. No game files are hosted here.</p>
+</footer>
+<script>
+for (const box of document.querySelectorAll(".compare")) {
+  const slider = box.querySelector("input");
+  const update = () => box.style.setProperty("--cut", slider.value + "%");
+  slider.addEventListener("input", update);
+  update();
+}
+</script>
+</body>
+</html>

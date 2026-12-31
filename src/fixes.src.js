@@ -1,0 +1,411 @@
+// ==UserScript==
+// @name         KSPWeb Fixes
+// @namespace    kspweb-fixes
+// @version      0.3.0
+// @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles.
+// @match        https://ksp.ishotupa.school/*
+// @run-at       document-start
+// @inject-into  page
+// @noframes
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  const log = (...a) => console.log("[KSPWeb Fixes]", ...a);
+  const canvas = () => document.getElementById("unityCanvas");
+  const gameRunning = () => {
+    const box = document.getElementById("unityContainer");
+    return !!box && box.style.display === "block";
+  };
+
+  // ---------------------------------------------------------------------------
+  // Fix 1: mod toggles do nothing (every mod is always loaded)
+  //
+  // The launcher declares its own `var history = []`, which shadows
+  // window.history. Its history.replaceState("?mods=...") call then throws, a
+  // try/catch hides it, and the game never sees the mod list. That variable is
+  // private, but it is an array, so giving arrays a replaceState that forwards
+  // to the real one repairs the call.
+  //
+  // kOS always stays on: without it the game throws an error while loading the
+  // main menu and none of the menu buttons work.
+  // ---------------------------------------------------------------------------
+  Object.defineProperty(Array.prototype, "replaceState", {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: function (state, title, url) {
+      const target = new URL(url, location.href);
+      const mods = (target.searchParams.get("mods") || "").split(",").filter((m) => m && m !== "none");
+      if (!mods.includes("kos")) mods.push("kos");
+      target.searchParams.set("mods", mods.join(","));
+      window.history.replaceState(state, title, target.pathname + target.search);
+      log("mod list passed to the game:", new URLSearchParams(location.search).get("mods"));
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Fix 2: browser shortcuts firing instead of game keys (F5 reloads the page)
+  //
+  // Only the browser's default action is cancelled. The event still reaches the
+  // game. F11, F12 and copy/paste are left alone on purpose.
+  // ---------------------------------------------------------------------------
+  const GAME_KEYS = new Set([
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
+    "Tab", "Space", "Backspace", "Slash", "Quote",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+  ]);
+  // Ctrl is throttle-down, so Ctrl + a flight key is easy to hit by accident.
+  const CTRL_KEYS = new Set([
+    "KeyS", "KeyD", "KeyA", "KeyE", "KeyR", "KeyF", "KeyG", "KeyH", "KeyJ",
+    "KeyK", "KeyL", "KeyO", "KeyP", "KeyU", "KeyB", "KeyM", "KeyZ", "KeyY",
+  ]);
+  const isTextInput = (el) => !!el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+
+  window.addEventListener("keydown", (e) => {
+    if (!gameRunning() || isTextInput(e.target)) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl ? !e.shiftKey && CTRL_KEYS.has(e.code) : GAME_KEYS.has(e.code)) e.preventDefault();
+  }, true);
+
+  // Browsers do not let a page block Ctrl+W, so ask before the tab closes.
+  window.addEventListener("beforeunload", (e) => {
+    if (!gameRunning()) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
+
+  // ---------------------------------------------------------------------------
+  // Fix 3: cannot type in text boxes
+  //
+  // Clicking a text box makes the game ask for a keyboard, but it only opens at
+  // the next touch, which a mouse never sends. Ctrl+click (Cmd+click on a Mac)
+  // does the normal click and then taps the same spot, which opens a typing bar
+  // at the bottom of the screen. Press Enter to confirm.
+  // ---------------------------------------------------------------------------
+  function sendTouch(type, x, y) {
+    const target = canvas();
+    const touch = {
+      identifier: 1, target,
+      clientX: x, clientY: y, pageX: x, pageY: y,
+      screenX: x, screenY: y, force: 1, radiusX: 1, radiusY: 1, rotationAngle: 0,
+    };
+    const active = type === "touchend" ? [] : [touch];
+    // A plain Event, because the Touch constructor is missing on some desktops.
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(e, {
+      touches: { value: active },
+      targetTouches: { value: active },
+      changedTouches: { value: [touch] },
+      ctrlKey: { value: false }, shiftKey: { value: false },
+      altKey: { value: false }, metaKey: { value: false },
+    });
+    target.dispatchEvent(e);
+  }
+
+  // One tap is not always enough, so repeat until the typing bar shows up.
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const typingBarOpen = () => isTextInput(document.activeElement);
+  let tapping = false;
+  async function tap(x, y) {
+    if (tapping) return;
+    tapping = true;
+    try {
+      await wait(500); // let the game handle the click first
+      for (let tries = 0; tries < 3 && !typingBarOpen(); tries++) {
+        sendTouch("touchstart", x, y);
+        await wait(300); // long enough to be seen at a low frame rate
+        sendTouch("touchend", x, y);
+        for (let i = 0; i < 10 && !typingBarOpen(); i++) await wait(100);
+      }
+    } finally {
+      tapping = false;
+    }
+  }
+
+  window.addEventListener("mouseup", (e) => {
+    if (!gameRunning() || e.target !== canvas() || e.button !== 0) return;
+    if (e.ctrlKey || e.metaKey) tap(e.clientX, e.clientY);
+  }, true);
+
+  // The game listens for keys on the whole window, so letters typed in the bar
+  // would also steer menus. This runs before the game's own listener. Typing
+  // still works, but Enter has to be handled here.
+  const isTypingBar = (el) => isTextInput(el) && !el.closest("#ckan, #modalBg");
+  for (const type of ["keydown", "keypress", "keyup"]) {
+    window.addEventListener(type, (e) => {
+      if (!gameRunning() || !isTypingBar(e.target)) return;
+      e.stopImmediatePropagation();
+      if (type === "keydown" && e.key === "Enter" && e.target.tagName === "INPUT") e.target.blur();
+    }, true);
+  }
+
+  // When the typing bar closes, focus is left on the page and the game stops
+  // hearing the keyboard. Hand it back.
+  window.addEventListener("focusout", (e) => {
+    if (!gameRunning() || !isTextInput(e.target)) return;
+    setTimeout(() => {
+      if (document.activeElement === document.body) canvas().focus();
+    }, 350);
+  }, true);
+
+  // ---------------------------------------------------------------------------
+  // Fix 5: right-clicking a part does not open its menu
+  //
+  // KSP ignores a right-click if the button seems to be held too long. At a low
+  // frame rate a normal click already looks too long. So the press is held back
+  // and delivered together with the release. If the mouse moves or the button
+  // stays down, it is a camera drag and the press is delivered right away.
+  // ---------------------------------------------------------------------------
+  const RIGHT = 2, CLICK_MS = 400, DRAG_PX = 6;
+  let press = null;
+  function releasePress() {
+    if (!press) return;
+    const { event, timer } = press;
+    press = null;
+    clearTimeout(timer);
+    const copy = new MouseEvent("mousedown", event);
+    copy.fromPatch = true;
+    canvas().dispatchEvent(copy);
+  }
+  window.addEventListener("mousedown", (e) => {
+    if (e.fromPatch || e.button !== RIGHT || !gameRunning() || e.target !== canvas()) return;
+    e.stopImmediatePropagation();
+    press = { event: e, timer: setTimeout(releasePress, CLICK_MS) };
+  }, true);
+  window.addEventListener("mousemove", (e) => {
+    if (press && Math.hypot(e.clientX - press.event.clientX, e.clientY - press.event.clientY) > DRAG_PX) releasePress();
+  }, true);
+  window.addEventListener("mouseup", (e) => { if (e.button === RIGHT) releasePress(); }, true);
+
+  // ---------------------------------------------------------------------------
+  // Fix 4: almost no atmospheric drag
+  //
+  // PartDatabase.cfg stores each part's drag shape: for 6 sides, the area, how
+  // blunt it is, and its depth. The copy shipped with the port was generated by
+  // a broken renderer: bluntness is 0.498 (mid-gray) everywhere and the areas
+  // are wrong. DRAG_DATA holds area and bluntness measured from the part models.
+  // Only shapes that still show the 0.498 signature are replaced, so this does
+  // nothing once the port ships good data.
+  // ---------------------------------------------------------------------------
+  const DRAG_DATA = /*DRAG_DATA*/{};
+  let gameModule = null;
+
+  document.addEventListener("load", (e) => {
+    if (!/Build\.loader\.js/.test((e.target && e.target.src) || "")) return;
+    const create = window.createUnityInstance;
+    window.createUnityInstance = (canvasEl, config, onProgress) => {
+      config.preRun = [(m) => { gameModule = m; }].concat(config.preRun || []);
+      return create(canvasEl, config, onProgress);
+    };
+  }, true);
+
+  // The game's file system is private, but creating a file returns its node, and
+  // from there the whole tree is reachable.
+  let fsRoot = null;
+  function findFile(path) {
+    if (!fsRoot) {
+      fsRoot = gameModule.FS_createDataFile("/tmp", "kspweb-fixes-probe", "x", true, true, true);
+      while (fsRoot.parent !== fsRoot) fsRoot = fsRoot.parent;
+    }
+    let node = fsRoot;
+    for (const part of path.split("/").filter(Boolean)) {
+      node = node && node.contents && node.contents[part];
+      if (node && node.mounted) node = node.mounted.root;
+    }
+    return node || null;
+  }
+
+  function fixDragText(text) {
+    let fixed = 0;
+    const out = text.split(/^(?=PART\s*$)/m).map((block) => {
+      const url = /url\s*=\s*(\S.*)/.exec(block);
+      const shapes = url && DRAG_DATA[url[1].trim().replace("Squad/Parts/", "")];
+      if (!shapes) return block;
+      let i = 0;
+      return block.replace(/(cube\s*=\s*)(.+)/g, (line, head, body) => {
+        const good = shapes[i++];
+        const v = body.split(",").map((s) => s.trim());
+        const at = v.length - 24; // values start after the optional name
+        if (!good || at < 0) return line;
+        for (let f = 0; f < 6; f++) {
+          const blunt = Number(v[at + f * 3 + 1]);
+          if (blunt !== 0 && Math.abs(blunt - 0.498) > 0.002) return line;
+        }
+        for (let f = 0; f < 6; f++) {
+          v[at + f * 3] = good[f * 2];
+          v[at + f * 3 + 1] = good[f * 2 + 1];
+        }
+        fixed++;
+        return head + v.join(", ");
+      });
+    }).join("");
+    return { out, fixed };
+  }
+
+  function fixDrag() {
+    const file = findFile("/ksp/userdata/PartDatabase.cfg");
+    if (!file) return log("drag: PartDatabase.cfg not found, skipped");
+    const text = new TextDecoder().decode(Uint8Array.from(file.contents.subarray(0, file.usedBytes)));
+    const { out, fixed } = fixDragText(text);
+    if (fixed) {
+      file.contents = new TextEncoder().encode(out);
+      file.usedBytes = file.contents.length;
+    }
+    log("drag: corrected", fixed, "part shapes");
+  }
+
+  // Unpacking finishes with this message, before the parts are loaded.
+  const originalLog = console.log;
+  console.log = function (...args) {
+    originalLog.apply(console, args);
+    if (typeof args[0] === "string" && args[0].includes("[KSPWeb] Virtual filesystem ready")) {
+      console.log = originalLog;
+      try { fixDrag(); } catch (err) { console.error("[KSPWeb Fixes] drag fix failed:", err); }
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Fix 6: every part has its fuel (and all other resources) twice
+  //
+  // A new part should copy its resource list from the part template. The port
+  // runs on a newer Unity, which already copies half of that list by itself, so
+  // the game thinks the list is ready. Loading the ship then does not find the
+  // fuel in it and adds it again. The check is inside Part.SetupResources in the
+  // compiled game, so it is replaced while the game downloads: always rebuild
+  // the list, and drop the second copy used for delta-v so it is rebuilt too.
+  //
+  // Code is found by pattern ("??" = any byte), not by position. If a future
+  // version of the port changes this code, nothing is touched.
+  // ---------------------------------------------------------------------------
+  const CODE_PATCHES = [{
+    name: "double fuel",
+    //     block block | this.resources != null      | && IsValid -> skip   | end
+    find: "02 40 02 40 20 00 28 02 a8 0b 22 01 04 40 20 01 41 00 10 ?? ?? 0d 01 0b 41 00 21 01 02 40 20 00 28 02 40 22 02 45 0d 00",
+    //                 this.simulationResources = null, then do nothing
+    put:  "02 40 02 40 20 00 41 00 36 02 ac 0b 01 01 01 01 01 01 01 01 01 01 01 01",
+  }].map((p) => ({
+    name: p.name, hits: 0,
+    find: p.find.split(" ").map((h) => (h === "??" ? -1 : parseInt(h, 16))),
+    put: p.put.split(" ").map((h) => parseInt(h, 16)),
+  }));
+  const LONGEST = Math.max(...CODE_PATCHES.map((p) => p.find.length));
+
+  function patchCode(bytes) {
+    for (const p of CODE_PATCHES) {
+      const { find, put } = p, n = find.length, last = bytes.length - n;
+      for (let i = bytes.indexOf(find[0]); i >= 0 && i <= last; i = bytes.indexOf(find[0], i + 1)) {
+        let k = 1;
+        while (k < n && (find[k] < 0 || bytes[i + k] === find[k])) k++;
+        if (k === n) { bytes.set(put, i); p.hits++; }
+      }
+    }
+  }
+
+  const instantiateStreaming = WebAssembly.instantiateStreaming;
+  if (instantiateStreaming) {
+    WebAssembly.instantiateStreaming = async function (source, imports) {
+      const response = await source;
+      if (!/Build\.wasm/.test(response.url) || !response.body) return instantiateStreaming.call(WebAssembly, response, imports);
+      // Work on the stream, so the browser can still compile while downloading.
+      // The end of each piece is kept back in case a pattern crosses the edge.
+      let kept = new Uint8Array(0);
+      const patched = response.body.pipeThrough(new TransformStream({
+        transform(piece, out) {
+          const bytes = new Uint8Array(kept.length + piece.length);
+          bytes.set(kept);
+          bytes.set(piece, kept.length);
+          patchCode(bytes);
+          const ready = Math.max(0, bytes.length - LONGEST);
+          kept = bytes.slice(ready);
+          if (ready) out.enqueue(bytes.subarray(0, ready));
+        },
+        flush(out) {
+          out.enqueue(kept);
+          for (const p of CODE_PATCHES) log(p.name + ":", p.hits === 1 ? "game code patched" : "not patched, found " + p.hits + " matches");
+        },
+      }));
+      return instantiateStreaming.call(WebAssembly, new Response(patched, { headers: { "Content-Type": "application/wasm" } }), imports);
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fix 7: the inside of the VAB and SPH is solid white
+  //
+  // Two mistakes in the port's converted shaders:
+  //
+  // a) Swapped values. Several values travel from vertex to fragment shader
+  //    packed in one vec4, and the first and last component got swapped. The fog
+  //    amount then holds a piece of the surface direction, so walls and floors
+  //    disappear in fog. The shader text is repaired before it is compiled.
+  //
+  // b) Placeholder shaders. The pass that adds extra lights is missing for some
+  //    materials and draws flat gray instead. It is added once per light, which
+  //    ends in pure white. Those draws are skipped.
+  // ---------------------------------------------------------------------------
+  function unswapShader(source) {
+    if (!source.includes("phase0_Output")) return source;
+    const packed = {};
+    const entry = (name) => packed[name] || (packed[name] = { writes: [], reads: [] });
+    for (const m of source.matchAll(/\b(phase0_Output\d+_\d+)\.([xyzw]+) = /g)) entry(m[1]).writes.push(m[2]);
+    for (const m of source.matchAll(/^\s*vs_\w+ = (phase0_Output\d+_\d+)\.([xyzw]+);/gm)) entry(m[1]).reads.push(m[2]);
+    for (const [name, { writes, reads }] of Object.entries(packed)) {
+      if (reads.length < 2) continue;
+      const first = reads[0], last = reads[reads.length - 1];
+      if (!/^x[yz]+$/.test(first) || last.length !== 1) continue;
+      // Proof of the swap: x is written alone, and the last component is written
+      // together with components of the first value.
+      const mixed = writes.some((w) => w.includes(last) && !w.includes("x") && [...w].some((c) => c !== last && first.includes(c)));
+      if (!writes.includes("x") || !mixed) continue;
+      const swap = (mask) => mask.replace(/./g, (c) => (c === "x" ? last : c === last ? "x" : c));
+      source = source.replace(new RegExp("^(\\s*vs_\\w+ = " + name + "\\.)([xyzw]+);", "gm"), (_, head, mask) => head + swap(mask) + ";");
+    }
+    return source;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fix 8: the water surface is invisible
+  //
+  // _PlanetOpacity is how solid the distant planet model is: 0 near the ground,
+  // 1 from space. The terrain fades with (1 - _PlanetOpacity), but the port's
+  // ocean shader multiplies with it directly. Near the ground that is 0, so you
+  // only see the sea floor.
+  // ---------------------------------------------------------------------------
+  function showWater(source) {
+    if (!/uniform[^;]*\b_oceanOpacity;/.test(source)) return source;
+    return source.replace(/(= )_PlanetOpacity;/g, "$11.0 - _PlanetOpacity;");
+  }
+
+  if (window.WebGL2RenderingContext) {
+    const gl = WebGL2RenderingContext.prototype;
+    const PLACEHOLDER = /SV_TARGET0 = vec4\(0\.5, 0\.5, 0\.5, 1\.0\);\s*return;/i;
+    const placeholders = new WeakSet();
+    let usingPlaceholder = false;
+    const { shaderSource, attachShader, useProgram } = gl;
+
+    gl.shaderSource = function (shader, source) {
+      if (PLACEHOLDER.test(source)) placeholders.add(shader);
+      return shaderSource.call(this, shader, showWater(unswapShader(source)));
+    };
+    gl.attachShader = function (program, shader) {
+      if (placeholders.has(shader)) placeholders.add(program);
+      return attachShader.call(this, program, shader);
+    };
+    gl.useProgram = function (program) {
+      usingPlaceholder = !!program && placeholders.has(program);
+      return useProgram.call(this, program);
+    };
+    for (const name of ["drawElements", "drawArrays", "drawElementsInstanced", "drawArraysInstanced"]) {
+      const draw = gl[name];
+      gl[name] = function (a, b, c, d, e) {
+        if (usingPlaceholder && this.isEnabled(this.BLEND) && this.getParameter(this.BLEND_SRC_RGB) === this.ONE &&
+            this.getParameter(this.BLEND_DST_RGB) === this.ONE) return;
+        return draw.call(this, a, b, c, d, e);
+      };
+    }
+  }
+
+  log("loaded");
+})();
