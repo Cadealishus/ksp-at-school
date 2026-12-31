@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KSPWeb Fixes</title>
-<meta name="description" content="A free userscript that fixes bugs in the browser version of Kerbal Space Program: white VAB, invisible water, double fuel, missing drag and more.">
+<meta name="description" content="A free script that fixes bugs in the browser version of Kerbal Space Program: white VAB, invisible water, double fuel, missing drag and more.">
 <meta property="og:title" content="KSPWeb Fixes">
 <meta property="og:description" content="Bug fixes for the browser version of Kerbal Space Program.">
 <meta property="og:image" content="https://cadealishus.github.io/ksp-at-school/img/vab-after.jpg">
@@ -62,6 +62,10 @@ dd { margin: 0; max-width: 62ch; }
 @media (min-width: 46rem) { .fixes div { grid-template-columns: 15rem 1fr; } }
 
 .pad { background: var(--slab); border-left: 12px solid var(--paint); border-radius: 0 4px 4px 0; padding: clamp(1.25rem, 4vw, 2.5rem); }
+h3 { font-size: 1.3125rem; font-weight: 600; line-height: 1.3; margin: 0 0 .35rem; }
+.ways { display: grid; gap: 2.5rem 3rem; margin-top: 1.75rem; }
+@media (min-width: 52rem) { .ways { grid-template-columns: 1fr 1fr; } }
+.drag { cursor: grab; margin: .5rem 0 .4rem; }
 ol { margin: 0 0 1.5rem; padding-left: 1.4rem; display: grid; gap: 1rem; max-width: 62ch; }
 ol li::marker { font-weight: 600; }
 ul { margin: 0; padding-left: 1.2rem; display: grid; gap: .6rem; max-width: 62ch; }
@@ -71,11 +75,11 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
 <body>
 <main>
   <header class="top">
-    <h1>Bug fixes for KSP in your browser</h1>
+    <h1>KSP in your browser, minus the bugs</h1>
     <div class="get">
       <p>One small script for the <a href="https://ksp.ishotupa.school/ksp/">browser port of Kerbal Space Program</a>. The VAB gets its walls back, fuel stops doubling, and air slows you down again.</p>
-      <a class="button" href="kspweb-fixes.user.js">Install the script</a>
-      <p class="small">Free, version <span id="version">0.3.0</span>. Needs <a href="#install">Tampermonkey</a>.</p>
+      <a class="button" href="https://ksp.ishotupa.school/ksp/" target="_blank" rel="noopener">Play KSP</a>
+      <p class="small">Opens the game on its own site. First time here? <a href="#install">Set up the fixes</a> (version <span id="version">0.4.0</span>).</p>
     </div>
   </header>
 
@@ -117,14 +121,31 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
 
   <section id="install">
     <div class="pad">
-      <h2>Install it</h2>
-      <ol>
-        <li><strong>Back up your saves.</strong> In a flight, press Esc, then Load Save, then Export.</li>
-        <li><strong>Add <a href="https://www.tampermonkey.net/">Tampermonkey</a> to your browser.</strong> In Chrome, also open its extension settings and turn on “Allow User Scripts”.</li>
-        <li><strong>Press the button below</strong> and confirm in the tab that opens. Then reload the game.</li>
-      </ol>
-      <a class="button" href="kspweb-fixes.user.js">Install the script</a>
-      <p class="small" style="margin:1.1rem 0 0">See a page full of code instead? Tampermonkey isn’t running yet, so go back to step 2. To turn the fixes off, switch the script off in Tampermonkey and reload.</p>
+      <h2>Set up the fixes</h2>
+      <p>Pick one way. If you have saves already, back them up first: in a flight, press Esc, then Load Save, then Export.</p>
+      <div class="ways">
+        <div>
+          <h3>With a bookmark</h3>
+          <p>Nothing to install, one extra click each time you play.</p>
+          <ol>
+            <li>Drag this to your bookmarks bar:<br><a id="bookmark" class="button drag" href="javascript:(() => {const game = 'https://ksp.ishotupa.school/ksp/';if (!location.href.startsWith(game)) { location.href = game; return; }const s = document.createElement('script');s.src = 'https://cadealishus.github.io/ksp-at-school/kspweb-fixes.user.js';s.onerror = () => alert('The fixes did not load.');document.head.append(s);})();">KSP fixes</a><br><span class="small" id="hint">No bar? Press Ctrl+Shift+B, or Cmd+Shift+B on a Mac.</span></li>
+            <li>Press <strong>Play KSP</strong> to open the launcher.</li>
+            <li>Click the bookmark. A yellow note says the fixes are on.</li>
+            <li>Press Play in the launcher.</li>
+          </ol>
+          <a class="button" href="https://ksp.ishotupa.school/ksp/" target="_blank" rel="noopener">Play KSP</a>
+        </div>
+        <div>
+          <h3>With Tampermonkey</h3>
+          <p>A few more minutes now, then the fixes are always on.</p>
+          <ol>
+            <li>Add <a href="https://www.tampermonkey.net/">Tampermonkey</a> to your browser. In Chrome, also open its extension settings and turn on “Allow User Scripts”.</li>
+            <li>Install the script and confirm in the tab that opens. If you see a page full of code, Tampermonkey isn’t running yet.</li>
+            <li>Reload the game.</li>
+          </ol>
+          <a class="button" href="kspweb-fixes.user.js">Install the script</a>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -143,6 +164,11 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
   <p class="small">Unofficial fan project, not connected to the makers of Kerbal Space Program or to the browser port. No game files are hosted here.</p>
 </footer>
 <script>
+// Clicking the bookmark on this page does nothing useful, so say what to do.
+document.getElementById("bookmark").addEventListener("click", (e) => {
+  e.preventDefault();
+  document.getElementById("hint").textContent = "Drag it up to your bookmarks bar, don’t click it here.";
+});
 for (const box of document.querySelectorAll(".compare")) {
   const slider = box.querySelector("input");
   const update = () => box.style.setProperty("--cut", slider.value + "%");

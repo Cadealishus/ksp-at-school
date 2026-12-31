@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.3.0
+// @version      0.4.0
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles.
 // @match        https://ksp.ishotupa.school/*
 // @run-at       document-start
@@ -19,6 +19,32 @@
     const box = document.getElementById("unityContainer");
     return !!box && box.style.display === "block";
   };
+
+  // A short note on the page, so you can tell whether the fixes are on.
+  function note(text) {
+    const show = () => {
+      const old = document.getElementById("kspwebFixesNote");
+      if (old) old.remove();
+      const el = document.createElement("div");
+      el.id = "kspwebFixesNote";
+      el.setAttribute("role", "status");
+      el.textContent = text;
+      el.style.cssText = "position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:2147483647;" +
+        "max-width:90vw;padding:12px 18px;border-radius:4px;background:#e3b11c;color:#202326;" +
+        "font:600 16px/1.35 system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.4);pointer-events:none";
+      document.body.append(el);
+      setTimeout(() => el.remove(), 6000);
+    };
+    if (document.body) show();
+    else document.addEventListener("DOMContentLoaded", show);
+  }
+
+  // This can start from Tampermonkey, from the bookmark, or from both. It must
+  // only run once, and it must be here before the game starts loading.
+  if (window.__kspwebFixes) return note("The fixes are already on.");
+  if (window.createUnityInstance) return note("Too late for this run. Reload, then click the bookmark before you press Play.");
+  window.__kspwebFixes = true;
+  note("Fixes are on. Press Play.");
 
   // ---------------------------------------------------------------------------
   // Fix 1: mod toggles do nothing (every mod is always loaded)

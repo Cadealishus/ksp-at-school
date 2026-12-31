@@ -1,0 +1,15 @@
+<!-- KSPWeb Fixes launcher. One file: open it as a page, or paste all of it into the HTML box on JSFiddle. -->
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; gap: 1rem; padding: 1.5rem; box-sizing: border-box; background: #25282b; color: #eceae3; font: 1.0625rem/1.5 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 2rem; line-height: 1.1; }
+  ol { margin: 0; padding-left: 1.3rem; display: grid; gap: .8rem; max-width: 34rem; }
+  a { display: inline-block; margin: .2rem 0; padding: .6rem 1.1rem; border-radius: 4px; background: #e3b11c; color: #202326; font-weight: 600; text-decoration: none; }
+  a:focus-visible { outline: 3px solid #eceae3; outline-offset: 3px; }
+  #bookmark { cursor: grab; }
+</style>
+<h1>KSP, minus the bugs</h1>
+<ol>
+  <li>First time only: drag this to your bookmarks bar.<br><a id="bookmark" onclick="return false" href="javascript:(() => {const game = 'https://ksp.ishotupa.school/ksp/';if (!location.href.startsWith(game)) { location.href = game; return; }const s = document.createElement('script');s.src = 'https://cadealishus.github.io/ksp-at-school/kspweb-fixes.user.js';s.onerror = () => alert('The fixes did not load.');document.head.append(s);})();">KSP fixes</a></li>
+  <li>Open the game on its own site.<br><a href="https://ksp.ishotupa.school/ksp/" target="_blank" rel="noopener">Play KSP</a></li>
+  <li>Click the bookmark, wait for the yellow note, then press Play.</li>
+</ol>

@@ -1,4 +1,4 @@
-// Builds ../kspweb-fixes.user.js from fixes.src.js + drag-measurements.json, and puts the version on the page.
+// Builds ../kspweb-fixes.user.js from fixes.src.js + drag-measurements.json, and puts the version and bookmark on the pages.
 // usage: node src/make.js
 "use strict";
 const fs = require("fs"), path = require("path"), at = (f) => path.join(__dirname, f);
@@ -11,6 +11,13 @@ for (const url in res) {
 }
 const out = fs.readFileSync(at("fixes.src.js"), "utf8").replace("/*DRAG_DATA*/{}", () => JSON.stringify(data));
 fs.writeFileSync(at("../kspweb-fixes.user.js"), out);
-const version = /@version\s+(\S+)/.exec(out)[1], page = at("../index.html");
-fs.writeFileSync(page, fs.readFileSync(page, "utf8").replace(/(<span id="version">)[^<]*/, "$1" + version));
+const version = /@version\s+(\S+)/.exec(out)[1];
+const bookmark = "javascript:" + fs.readFileSync(at("bookmark.js"), "utf8").replace(/^\/\/.*$/gm, "").replace(/\s*\n\s*/g, "");
+if (/["%#&]/.test(bookmark)) throw new Error("the bookmark must not contain any of: \" % # &");
+for (const name of ["index.html", "launcher.html"]) {
+  const page = at("../" + name);
+  fs.writeFileSync(page, fs.readFileSync(page, "utf8")
+    .replace(/(<span id="version">)[^<]*/, (all, tag) => tag + version)
+    .replace(/(<a id="bookmark"[^>]*? href=")[^"]*/, (all, tag) => tag + bookmark));
+}
 console.log("version", version, "parts", Object.keys(data).length, "shapes", cubes, "size", (out.length / 1024 | 0) + " KB");
