@@ -99,9 +99,33 @@
   // This one moves its parts in another way than the game's own module does.
   const NEEDS_PLUGIN = (n) => n.name === "MODULE" && MM.value(n, "name") === "ModuleRestockLinkedMesh";
 
+  // --- Firefly is a plugin, so it can't run here. Its pictures of sparks and smoke can
+  // be used for the re-entry flames though, in this order.
+  const FIREFLY = ["ChunkSprite", "ChunkSprite1", "SmokeSprite", "SparkSprite"].map((n) => "firefly/assets/textures/" + n.toLowerCase() + ".png");
+  const fireflyFiles = (zip) => FIREFLY.map((path) => zip.files.find((f) => f.path.toLowerCase() === path));
+  async function fireflyPictures(zip) {
+    const size = 256, canvas = document.createElement("canvas"), pen = canvas.getContext("2d", { willReadFrequently: true });
+    canvas.width = canvas.height = size;
+    const pictures = [];
+    for (const f of fireflyFiles(zip)) {
+      if (!f) { pictures.push(null); continue; }
+      const image = await createImageBitmap(new Blob([await zip.get(f)], { type: "image/png" }));
+      pen.clearRect(0, 0, size, size);
+      pen.drawImage(image, 0, 0, size, size);
+      pictures.push(new Uint8Array(pen.getImageData(0, 0, size, size).data.buffer));
+    }
+    return pictures;
+  }
+
   // --- import
   async function importZip(file) {
     const zip = await openZip(file), count = {};
+    if (fireflyFiles(zip).some(Boolean)) {
+      const mod = { id: "firefly", name: "Firefly", on: true, shrink: 1, groups: {}, size: file.size, parts: 0, patches: 0, pictures: true, missing: [] };
+      await store("zips", "readwrite", (s) => s.put(file, mod.id));
+      await saveMod(mod);
+      return mod;
+    }
     const missing = new Set(), hidden = new Set(), groups = {}; let parts = 0, patches = 0;
     for (const f of zip.files) {
       if (!/\.cfg$/i.test(f.path)) continue;
@@ -174,7 +198,12 @@
   const added = []; // emptied once the game has loaded them
   let prepared = null;
   async function prepareMods(progress) {
-    const mods = (await listMods()).filter((m) => m.on);
+    let mods = (await listMods()).filter((m) => m.on);
+    const firefly = mods.find((m) => m.pictures);
+    if (firefly) try {
+      Flames.sprites = await fireflyPictures(await openZip(await store("zips", "readonly", (s) => s.get(firefly.id))));
+    } catch (error) { console.error("[KSPWeb Fixes] Firefly pictures:", error); }
+    mods = mods.filter((m) => !m.pictures);
     if (!mods.length) return null;
     progress("Reading mods...");
     const present = new Set(["squad"]), blacklist = [], configs = [], lookup = new Map(), byBare = new Map();
@@ -401,7 +430,7 @@
       const names = Object.keys(mod.groups).sort();
       return el("li", {},
         el("div", { className: "kw-row" },
-          el("label", {}, box, el("strong", { textContent: mod.name })), size,
+          el("label", {}, box, el("strong", { textContent: mod.name })), mod.pictures ? el("span", { textContent: "Sparks and smoke for the flames" }) : size,
           el("button", { textContent: "Remove", onclick: async () => { await removeMod(mod.id); showMods(mod.name + " was removed."); } })),
         names.length > 1 ? el("details", {}, el("summary", { textContent: "Choose part types" }),
           el("div", { className: "kw-groups" }, ...names.map((name) => {
@@ -439,7 +468,7 @@
       await showMods("Importing " + file.name + " (" + megabytes(file.size) + ")...");
       try {
         const mod = await importZip(file);
-        results.push(mod.name + " was imported.");
+        results.push(mod.pictures ? "Firefly was imported. Its sparks and smoke will show up in the re-entry flames." : mod.name + " was imported.");
       } catch (error) {
         results.push(file.name + ": " + error.message);
       }

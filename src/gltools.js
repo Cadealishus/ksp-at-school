@@ -49,7 +49,7 @@
     function texture(target, format, size, { mips = 1, wrap = gl.REPEAT, filter = gl.LINEAR } = {}) {
       const t = { target, texture: gl.createTexture() };
       gl.activeTexture(gl.TEXTURE0 + UNIT); gl.bindTexture(target, t.texture);
-      if (target === gl.TEXTURE_3D) gl.texStorage3D(target, mips, format, size[0], size[1], size[2]); else gl.texStorage2D(target, mips, format, size[0], size[1]);
+      if (target === gl.TEXTURE_3D || target === gl.TEXTURE_2D_ARRAY) gl.texStorage3D(target, mips, format, size[0], size[1], size[2]); else gl.texStorage2D(target, mips, format, size[0], size[1]);
       gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, mips > 1 ? gl.LINEAR_MIPMAP_LINEAR : filter);
       gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
       for (const side of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(target, side, wrap);

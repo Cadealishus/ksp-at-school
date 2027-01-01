@@ -1,10 +1,11 @@
   // ---------------------------------------------------------------------------
   // Re-entry flames
   //
-  // The idea comes from Firefly by MirageDev, but none of its code or art is used:
-  // it builds its flames with geometry shaders, which browsers don't have. This
-  // remembers how the game drew the ship, draws it again as the wind sees it, and
-  // then walks through the glowing air around that shape.
+  // The idea comes from Firefly by MirageDev, but none of its code is used: it builds
+  // its flames with geometry shaders, which browsers don't have. This remembers how
+  // the game drew the ship, draws it again as the wind sees it, and then walks through
+  // the glowing air around that shape. Sparks and smoke come on top. Their pictures are
+  // made here too, unless the player adds their own Firefly zip: then it uses those.
   // ---------------------------------------------------------------------------
   const FLAME_COLORS = { // sheet in front, wake, end of the wake
     Kerbin: [[2.1, 1.25, 0.80], [2.3, 0.85, 0.22], [1.3, 0.28, 0.13]],
@@ -18,6 +19,35 @@
     const { program, set, texture, target, freeTarget, triangle, plain, leaveNoTrace } = glTools(gl);
     const HULL = 128, SCALE = 0.5;
     const plasma = program("plasma.frag", { FLAME_STEPS: 36 }), glow = program("glow.frag");
+    const sparks = program("sparks.frag", {}, [], { vertex: "sparks.vert", common: false }), sprite = program("sprite.frag", {}, ["noise.glsl"]);
+    const SPRITE = 256, COUNTS = [46, 80, 30, 7]; // smoke, sparks, chunks, clusters
+    let sprites = null;
+    // pictures: a list of four blocks of pixels from Firefly, or nothing for my own.
+    function makeSprites(pictures) {
+      const size = SPRITE;
+      sprites = texture(gl.TEXTURE_2D_ARRAY, gl.RGBA8, [size, size, 4], { mips: 9, wrap: gl.CLAMP_TO_EDGE });
+      const frame = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+      for (let i = 0; i < 4; i++) {
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, sprites.texture, 0, i);
+        plain(size, size);
+        set(sprite, { kind: i });
+        triangle();
+      }
+      gl.deleteFramebuffer(frame);
+      gl.activeTexture(gl.TEXTURE0 + 24); gl.bindTexture(sprites.target, sprites.texture);
+      if (pictures) upload(() => pictures.forEach((pixels, i) => { if (pixels) gl.texSubImage3D(sprites.target, 0, 0, 0, i, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels); }));
+      gl.generateMipmap(sprites.target);
+    }
+    // The game may have odd settings for reading pixels from memory.
+    function upload(work) {
+      const keep = [gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_ROWS, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_IMAGES, gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL].map((n) => [n, gl.getParameter(n)]), buffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+      for (const [n] of keep) gl.pixelStorei(n, n === gl.UNPACK_ALIGNMENT ? 1 : 0);
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+      work();
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+      for (const [n, v] of keep) gl.pixelStorei(n, v);
+    }
     const hulls = new Map(); // where the game keeps the corner positions -> program
     const hullFor = (place) => { if (!hulls.has(place)) hulls.set(place, program("hull.frag", {}, [], { vertex: "hull.vert", common: false, names: { in_POSITION0: place } })); return hulls.get(place); };
 
@@ -37,13 +67,8 @@
     const drop = (r) => { gl.deleteFramebuffer(r.frame); gl.deleteRenderbuffer(r.depth); gl.deleteTexture(r.texture); };
     let hull = null, seen = null, picture = null, frames = 0;
     leaveNoTrace(() => {
-      const keep = [gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_ROWS, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_IMAGES].map((n) => [n, gl.getParameter(n)]), buffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
-      for (const [n] of keep) gl.pixelStorei(n, n === gl.UNPACK_ALIGNMENT ? 1 : 0);
-      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-      gl.bindTexture(noise.target, noise.texture);
-      gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 32, 32, 32, gl.RED, gl.UNSIGNED_BYTE, grain);
-      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
-      for (const [n, v] of keep) gl.pixelStorei(n, v);
+      gl.activeTexture(gl.TEXTURE0 + 24); gl.bindTexture(noise.target, noise.texture);
+      upload(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 32, 32, 32, gl.RED, gl.UNSIGNED_BYTE, grain));
       hull = room(gl.RGBA16F, [HULL, HULL], 8);
     });
 
@@ -65,10 +90,11 @@
     // scene: middle of the ship, wind (the way it flies), side and over (at right angles to
     // it), wide, ahead, tail (sizes), eye, right, up, back (camera), zoomX, zoomY, depthA, depthB.
     function draw(parts, scene) {
-      for (const p of [plasma, glow, ...parts.map((x) => hullFor(x.corner))]) { if (!p.ready()) return false; if (!p.ok) { p.check(); p.ok = true; } }
+      for (const p of [plasma, glow, sparks, sprite, ...parts.map((x) => hullFor(x.corner))]) { if (!p.ready()) return false; if (!p.ok) { p.check(); p.ok = true; } }
       const buffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
       return leaveNoTrace((s) => {
         const size = [Math.max(1, Math.round(s.view[2] * SCALE)), Math.max(1, Math.round(s.view[3] * SCALE))];
+        if (!sprites) makeSprites(scene.sprites);
         if (!picture || picture.width !== size[0] || picture.height !== size[1]) {
           if (picture) { freeTarget(picture); drop(seen); }
           picture = target(...size); seen = room(gl.RGBA16F, size, 1, gl.NEAREST);
@@ -99,8 +125,11 @@
         gl.viewport(...s.view);
         gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
         gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+        const shared = { hull, counts: COUNTS, wide, tail, heat: scene.heat, time: scene.time, scale: scene.scale, middle, wind, side, over, eye, right, up, back, hotColor: scene.colors[0], warmColor: scene.colors[1], coolColor: scene.colors[2], projection: [scene.depthA, scene.depthB, scene.zoomX, scene.zoomY], sprites };
         set(glow, { projection: [scene.depthA, scene.depthB], reach: wide * 0.6, colorTexture: picture.color, depthTexture: picture.depth });
         triangle();
+        set(sparks, shared);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, COUNTS.reduce((a, b) => a + b));
         return true;
       });
     }
@@ -234,7 +263,7 @@
       const wide = across * 2.1, tail = length + across * (5 + 9 * Math.min(1, scene.heat)), ahead = length + across * 0.8;
       const origin = [0, 1, 2].map((i) => side[i] * center[0] + over[i] * center[1] + wind[i] * center[2]);
       const time = (performance.now() - started) / 1000;
-      if (renderer.draw(found, { ...view, middle: origin, wind, side, over, wide, ahead, tail, gap: across * 0.22, heat: scene.heat, time: time % 1000, colors: FLAME_COLORS[scene.planet] || FLAME_COLORS.Kerbin })) { drawn++; errors = 0; }
+      if (renderer.draw(found, { ...view, middle: origin, wind, side, over, wide, ahead, tail, gap: across * 0.22, scale: across / 2, sprites: Flames.sprites, heat: scene.heat, time: time % 1000, colors: FLAME_COLORS[scene.planet] || FLAME_COLORS.Kerbin })) { drawn++; errors = 0; }
     }
     function failed(error) {
       parts = null;
@@ -243,5 +272,5 @@
       console.error("[KSPWeb Fixes] re-entry flames:", error);
       note("The re-entry flames don't work here: " + error.message.slice(0, 160) + ".");
     }
-    return { watch, cameraStarts, cameraDone, failed, get on() { return on; }, set on(v) { turn(v); }, get drawn() { return drawn; }, set force(v) { force = v; }, get parts() { return parts; }, get scene() { return scene; }, heatOf, ship };
+    return { sprites: null, watch, cameraStarts, cameraDone, failed, get on() { return on; }, set on(v) { turn(v); }, get drawn() { return drawn; }, set force(v) { force = v; }, get parts() { return parts; }, get scene() { return scene; }, heatOf, ship };
   })();

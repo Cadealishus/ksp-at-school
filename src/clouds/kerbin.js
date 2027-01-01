@@ -91,7 +91,7 @@
       const layer = 1 << unity("GameObject", "get_layer")(unity("Component", "get_gameObject")(planet)), power = unity("Light", "get_intensity");
       const lamps = Frame.findAll("Light", "UnityEngine").filter((l) => unity("Light", "get_type")(l) === 1 && unity("Light", "get_cullingMask")(l) & layer).sort((a, b) => power(b) - power(a));
       if (!lamps.length) return null;
-      menu = { logic, id: id(logic), planet, lamp: unity("Component", "get_transform")(lamps[0]) };
+      menu = { logic, id: id(logic), planet, where: where(planet), lamps: Frame.findAll("Light", "UnityEngine"), lamp: unity("Component", "get_transform")(lamps[0]) };
       return menu;
     }
     function menuView(camera) {
@@ -107,7 +107,7 @@
       const angle = (time * wind / radius) % (2 * Math.PI), c = Math.cos(angle), s = Math.sin(angle);
       const local = (v) => { const [x, y, z] = unturn(rotation, v); return [x * c + z * s, y, z * c - x * s]; };
       return {
-        ...CLOUD_SKY, layers, radius, eye: local(from), right: local(seen.right), up: local(seen.up), ahead: local(seen.back.map((v) => -v)), sun: local(light),
+        ...CLOUD_SKY, turn: local, layers, radius, eye: local(from), right: local(seen.right), up: local(seen.up), ahead: local(seen.back.map((v) => -v)), sun: local(light),
         zoomX: seen.zoomX, zoomY: seen.zoomY, depthA: seen.depthA, depthB: seen.depthB, unit: scale, lift: far ? 0.02 : 0,
         shapeOffset: [0, (time * 0.0009) % 1, 0], maxDistance: far ? 260000 : CLOUD_SKY.maxDistance,
       };
@@ -123,7 +123,7 @@
       return renderer.ready();
     }
     function planetDone(name, camera) {
-      if (name !== MENU || scene() !== MAIN_MENU || !getReady("menu", true)) return;
+      if (Space.on || name !== MENU || scene() !== MAIN_MENU || !getReady("menu", true)) return;
       const v = menuView(camera);
       if (v && renderer.draw(v)) errors = 0;
     }
@@ -144,5 +144,7 @@
       console.error("[KSPWeb Fixes] clouds:", error);
       note("The clouds don't work here: " + error.message.slice(0, 160) + ".");
     }
-    return { cameraDone, planetDone, cameraStarts() {}, failed, get on() { return level !== "off"; }, get level() { return level; }, set level(name) { level = name; if (renderer) renderer.forget(); if (name === "off" && flatHidden) hideFlatClouds(false); drawn = 0; }, get drawn() { return drawn; }, get renderer() { return renderer; }, kerbin, get layers() { return layers; } };
+    // For the view from space: bakes the noise if needed, and says whether it is done.
+    const prepare = (kind) => { if (level !== "off") return getReady(kind, true); level = "low"; try { return getReady(kind, true); } finally { level = "off"; } };
+    return { scene, cameraDone, planetDone, menuPlanet, menuView, prepare, noise: () => renderer && renderer.ready() && renderer.noise, cameraStarts() {}, failed, get on() { return level !== "off"; }, get level() { return level; }, set level(name) { level = name; if (renderer) renderer.forget(); if (name === "off" && flatHidden) hideFlatClouds(false); drawn = 0; }, get drawn() { return drawn; }, get renderer() { return renderer; }, kerbin, get layers() { return layers; } };
   })();

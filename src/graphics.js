@@ -1,7 +1,7 @@
   // ---------------------------------------------------------------------------
   // Graphics settings (F7 in the game)
   // ---------------------------------------------------------------------------
-  const GRAPHICS = { clouds: "low", flames: "on" };
+  const GRAPHICS = { clouds: "low", flames: "on", menu: "on" };
   try { Object.assign(GRAPHICS, JSON.parse(localStorage.getItem("kspwebGraphics") || "{}")); } catch (_) { /* unreadable settings: use the normal ones */ }
   if (GRAPHICS.clouds !== "off" && !CLOUD_LEVELS[GRAPHICS.clouds]) GRAPHICS.clouds = "low";
   function setGraphics(name, value) {
@@ -9,16 +9,18 @@
     try { localStorage.setItem("kspwebGraphics", JSON.stringify(GRAPHICS)); } catch (_) { /* works until the page is reloaded */ }
     if (name === "clouds") Clouds.level = value;
     if (name === "flames") Flames.on = value === "on";
+    if (name === "menu") Space.on = value === "on";
   }
   function startGraphics() {
     Clouds.level = GRAPHICS.clouds;
     Flames.on = GRAPHICS.flames === "on";
-    Frame.add(Clouds, Flames);
+    Space.on = GRAPHICS.menu === "on";
+    Frame.add(Clouds, Space, Flames);
     Frame.start(gameContext);
     try {
-      if (localStorage.getItem("kspwebGraphicsHint")) return;
-      localStorage.setItem("kspwebGraphicsHint", "shown");
-      note("New: 3D clouds and re-entry flames! If the game feels slow, press F7 to turn them down.", 15);
+      if (localStorage.getItem("kspwebGraphicsHint") === "2") return;
+      localStorage.setItem("kspwebGraphicsHint", "2");
+      note("New: 3D clouds, re-entry flames and a main menu with real air and northern lights! If the game feels slow, press F7 to turn them down.", 15);
     } catch (_) { /* a private window can't remember it, so don't nag */ }
   }
 
@@ -33,6 +35,7 @@
     const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics" }),
       el("label", {}, "3D clouds on Kerbin", choice("clouds", [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["ultra", "Ultra"]])),
       el("label", {}, "Re-entry flames", choice("flames", [["on", "On"], ["off", "Off"]])),
+      el("label", {}, "Main menu with air, aurora and glow", choice("menu", [["on", "On"], ["off", "Off"]])),
       speed,
       el("p", { className: "kw-small", textContent: "Pick the highest setting that still feels smooth. Changes work right away." }),
       el("div", { className: "kw-buttons" }, el("button", { textContent: "Close (F7)", onclick: toggleGraphics })));

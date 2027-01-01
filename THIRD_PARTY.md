@@ -67,3 +67,7 @@ No code or art from blackrack's volumetric clouds or EVE is in this repository. 
 ## Mods you import
 
 This repository contains no mod files. ReStock, BDArmory and other mods have their own licenses. You download them from their own pages, and they stay in your browser.
+
+## Firefly
+
+The re-entry flames were inspired by [Firefly](https://github.com/M1rageDev/Firefly) by MirageDev. Neither its code nor its pictures are in this repository: the flames and their sparks are drawn by shaders written for this project. If you import your own Firefly zip, your browser reads the pictures of sparks and smoke from it and shows those instead. They stay in your browser.
