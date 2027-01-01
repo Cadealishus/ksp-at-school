@@ -12,10 +12,11 @@
     const empty = gl.createVertexArray();
 
     // --- small WebGL helpers
-    function program(fragment, defines = {}, parts = [], { vertex = "screen.vert", common = true, names = {} } = {}) {
+    // "shared" is code that goes in front of both halves of the program.
+    function program(fragment, defines = {}, parts = [], { vertex = "screen.vert", common = true, shared = "", names = {} } = {}) {
       const head = Object.entries(defines).map(([k, v]) => "#define " + k + " " + v + "\n").join("");
       const p = gl.createProgram();
-      const shaders = [[gl.VERTEX_SHADER, SHADERS[vertex]], [gl.FRAGMENT_SHADER, (common ? SHADERS["common.glsl"] + head : "") + parts.map((n) => SHADERS[n]).join("\n") + SHADERS[fragment]]].map(([type, code]) => {
+      const shaders = [[gl.VERTEX_SHADER, (shared && SHADERS[shared]) + SHADERS[vertex]], [gl.FRAGMENT_SHADER, (shared ? SHADERS[shared] : common ? SHADERS["common.glsl"] + head : "") + parts.map((n) => SHADERS[n]).join("\n") + SHADERS[fragment]]].map(([type, code]) => {
         const s = gl.createShader(type);
         gl.shaderSource(s, code); gl.compileShader(s); gl.attachShader(p, s);
         return s;

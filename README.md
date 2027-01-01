@@ -4,7 +4,8 @@ A userscript that fixes bugs in the browser port of Kerbal Space Program at `ksp
 
 It also adds:
 
-- **3D clouds and re-entry flames (F7):** real volumetric clouds on Kerbin, with four quality levels, and plasma that wraps around the shape of your ship. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda. Import your own Firefly zip under "My mods" and the flames use its sparks and smoke.
+- **3D clouds (F7):** real volumetric clouds on Kerbin, with four quality levels. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda.
+- **Firefly re-entry effects (F7):** a port of [Firefly](https://github.com/M1rageDev/Firefly) by MirageDev. The heat shield glows, and the plasma trail grows out of the real shape of your ship. Import your own Firefly zip under "My mods" to use its sparks and smoke too. Scorch marks stay on the side that took the heat, after [BurnMarks](https://github.com/CritZitGaming/KSP-BurnMarks) by CritZitGaming.
 - **New main menu:** Kerbin with real air, sharp clouds, a night side and northern lights, in front of a nebula. F7 turns it off.
 - **My mods:** import part mods such as ReStock from their normal zip. Models, textures and configs work. Plugin code (`.dll`) does not.
 - **Planet mover (F8):** push planets and moons with your engines, and crash them into each other. Based on [Celestial Body Mover](https://github.com/Clayell/CelestialBodyMover) by Clayel.
@@ -33,7 +34,8 @@ This is an unofficial fan project. It contains no game files.
 | `src/build.js`, `src/mu.js` | Measure the part shapes again. Needs the game's files |
 | `src/test.js` | Checks the drag fix. Needs the game's files |
 | `src/test-mods.js` | Checks the mod importer with a real mod zip. Needs the game's files |
-| `THIRD_PARTY.md` | Licenses of work by others |
+| `THIRD_PARTY.md` | Work by others, and its licenses |
+| `LICENSE` | The license of this project: GPL-3.0 |
 
 ## Making a change
 

@@ -14,7 +14,7 @@ const indent = (code) => code.trimEnd().replace(/^(?=.)/gm, "  ");
 const mods = indent(read("modulemanager.js")) + "\n\n" + read("mods.js").replace("/*KNOWN_MODULES*/", () => read("known-modules.txt").trim()) + ["game.js", "planets.js", "boom.js", "planetwindow.js"].map((f) => "\n" + read(f)).join("");
 // The shaders lose their comments and indents, the rest of the code keeps them.
 const shaders = Object.fromEntries(["clouds", "flames", "space"].flatMap((dir) => fs.readdirSync(at(dir)).filter((f) => /\.(vert|frag|glsl)$/.test(f)).map((f) => [f, read(dir + "/" + f).replace(/\/\*[^]*?\*\//g, "").replace(/\/\/.*$/gm, "").replace(/^\s+|[ \t]+$/gm, "").replace(/\n+/g, "\n")])));
-const clouds = ["gltools.js", "frame.js", "clouds/renderer.js", "clouds/kerbin.js", "space/space.js", "flames/flames.js", "graphics.js"].map((f) => "\n" + read(f)).join("").replace("/*SHADERS*/{}", () => JSON.stringify(shaders));
+const clouds = ["gltools.js", "frame.js", "clouds/renderer.js", "clouds/kerbin.js", "space/space.js", "flames/meshes.js", "flames/flames.js", "graphics.js"].map((f) => "\n" + read(f)).join("").replace("/*SHADERS*/{}", () => JSON.stringify(shaders));
 const out = read("fixes.src.js").replace("/*DRAG_DATA*/{}", () => JSON.stringify(data)).replace("/*MODS*/", () => mods + clouds);
 fs.writeFileSync(at("../kspweb-fixes.user.js"), out);
 const version = /@version\s+(\S+)/.exec(out)[1];

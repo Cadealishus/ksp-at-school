@@ -1,19 +1,21 @@
   // ---------------------------------------------------------------------------
   // Graphics settings (F7 in the game)
   // ---------------------------------------------------------------------------
-  const GRAPHICS = { clouds: "low", flames: "on", menu: "on" };
+  const GRAPHICS = { clouds: "low", flames: "on", scorch: "on", menu: "on" };
   try { Object.assign(GRAPHICS, JSON.parse(localStorage.getItem("kspwebGraphics") || "{}")); } catch (_) { /* unreadable settings: use the normal ones */ }
   if (GRAPHICS.clouds !== "off" && !CLOUD_LEVELS[GRAPHICS.clouds]) GRAPHICS.clouds = "low";
   function setGraphics(name, value) {
     GRAPHICS[name] = value;
     try { localStorage.setItem("kspwebGraphics", JSON.stringify(GRAPHICS)); } catch (_) { /* works until the page is reloaded */ }
     if (name === "clouds") Clouds.level = value;
-    if (name === "flames") Flames.on = value === "on";
+    if (name === "flames") Flames.level = value;
+    if (name === "scorch") Flames.scorch = value === "on";
     if (name === "menu") Space.on = value === "on";
   }
   function startGraphics() {
     Clouds.level = GRAPHICS.clouds;
-    Flames.on = GRAPHICS.flames === "on";
+    Flames.level = GRAPHICS.flames;
+    Flames.scorch = GRAPHICS.scorch === "on";
     Space.on = GRAPHICS.menu === "on";
     Frame.add(Clouds, Space, Flames);
     Frame.start(gameContext);
@@ -34,7 +36,8 @@
     const speed = el("p", { className: "kw-status" });
     const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics" }),
       el("label", {}, "3D clouds on Kerbin", choice("clouds", [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["ultra", "Ultra"]])),
-      el("label", {}, "Re-entry flames", choice("flames", [["on", "On"], ["off", "Off"]])),
+      el("label", {}, "Re-entry effects (Firefly)", choice("flames", [["off", "Off"], ["low", "Low"], ["on", "High"]])),
+      el("label", {}, "Scorch marks after re-entry", choice("scorch", [["on", "On"], ["off", "Off"]])),
       el("label", {}, "Main menu with air, aurora and glow", choice("menu", [["on", "On"], ["off", "Off"]])),
       speed,
       el("p", { className: "kw-small", textContent: "Pick the highest setting that still feels smooth. Changes work right away." }),
