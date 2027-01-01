@@ -42,3 +42,4 @@ namespace UnityEngine {
   public partial class Texture2D { public Texture2D(int w, int h, TextureFormat f, bool mips) { } public void LoadRawTextureData(byte[] data) { } public void Apply(bool mips, bool done) { } }
 }
 public class KSPUtil { public static string ApplicationRootPath { get { return null; } } }
+namespace UnityEngine { public partial class ParticleSystem { public void SetParticles(Particle[] all, int n) { } } }

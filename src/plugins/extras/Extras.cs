@@ -581,7 +581,11 @@ namespace Extra
     }
     public static partial class UnityEngine_Collider { public static PhysicMaterial get_material(Collider c) { return c.sharedMaterial; } }
     public static partial class UnityEngine_Joint { public static Vector3 get_currentTorque(Joint j) { return Vector3.zero; } }
-    public static partial class UnityEngine_ParticleSystem { public static void Clear(ParticleSystem p) { } }
+    public static partial class UnityEngine_ParticleSystem
+    {
+        public static void Clear(ParticleSystem p) { }
+        public static void SetParticles(ParticleSystem p, ParticleSystem.Particle[] all) { p.SetParticles(all, all == null ? 0 : all.Length); }
+    }
     public static partial class UnityEngine_ParticleSystem_MainModule
     {
         public static void set_loop(ref ParticleSystem.MainModule m, bool b) { }
