@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.9.0
+// @version      0.10.0
 // @license      GPL-3.0-only
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
@@ -226,7 +226,8 @@
     if (!/Build\.loader\.js/.test((e.target && e.target.src) || "")) return;
     const create = window.createUnityInstance;
     window.createUnityInstance = (canvasEl, config, onProgress) => {
-      config.preRun = [(m) => { gameModule = m; holdForMods(m); }].concat(config.preRun || []);
+      Plugins.decide();
+      config.preRun = [(m) => { gameModule = m; Plugins.prepare(m, holdForMods(m)); }].concat(config.preRun || []);
       return create(canvasEl, config, onProgress);
     };
   }, true);
@@ -371,6 +372,11 @@
       attempt("drag fix", fixDrag);
       attempt("cloud fix", keepClouds);
       attempt("mods", addPrepared);
+      attempt("plugins", Plugins.showFiles);
+    } else if (line.includes("AssemblyLoader: Loading assemblies")) { // the game looks for mods with a plugin
+      attempt("plugins", Plugins.register);
+    } else if (line.includes("[ModuleManager] The files are loaded")) {
+      attempt("sounds", Plugins.addSounds);
     } else if (line.includes("[KSPWeb] Reclaimed")) { // everything loaded, files deleted
       attempt("cloud fix", restoreClouds);
       attempt("mods", forgetAdded);
@@ -426,8 +432,12 @@
       // Work on the stream, so the browser can still compile while downloading.
       // The end of each piece is kept back in case a pattern crosses the edge.
       let kept = new Uint8Array(0);
+      const open = Plugins.on ? Plugins.opener() : (piece) => piece;
+      if (Plugins.on) imports = Plugins.watchErrors(imports);
       const patched = response.body.pipeThrough(new TransformStream({
-        transform(piece, out) {
+        transform(part, out) {
+          const piece = open(part);
+          if (!piece.length) return;
           const bytes = new Uint8Array(kept.length + piece.length);
           bytes.set(kept);
           bytes.set(piece, kept.length);
@@ -441,7 +451,9 @@
           for (const p of CODE_PATCHES) log(p.name + ":", p.hits === 1 ? "game code patched" : "not patched, found " + p.hits + " matches");
         },
       }));
-      return instantiateStreaming.call(WebAssembly, new Response(patched, { headers: { "Content-Type": "application/wasm" } }), imports);
+      const game = await instantiateStreaming.call(WebAssembly, new Response(patched, { headers: { "Content-Type": "application/wasm" } }), imports);
+      Plugins.started(game.instance);
+      return game;
     };
   }
 

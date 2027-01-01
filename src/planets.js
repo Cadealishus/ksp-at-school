@@ -4,7 +4,7 @@
   // Land on a planet or moon, aim an engine at the ground and push the whole world.
   // The rules for thrust and crashes are ported from Celestial Body Mover by Clayel
   // (MIT license, https://github.com/Clayell/CelestialBodyMover). The original is a
-  // C# plugin, which cannot run in this port, so this calls the same functions of
+  // C# plugin. This works with plugins switched off, and calls the same functions of
   // the game from JavaScript. The original license:
   //
   // MIT License

@@ -1,8 +1,8 @@
   // ---------------------------------------------------------------------------
   // Stand-ins for the plugins most part mods need
   //
-  // Plugin code can't run here, but much of what it does can be said with the
-  // game's own modules. B9PartSwitch's subtypes become the game's part variants,
+  // With "Plugins" switched off no mod code runs, but much of what it does can be
+  // said with the game's own modules. B9PartSwitch's subtypes become the game's part variants,
   // and every tank gets the fuel its default subtype would have.
   // ---------------------------------------------------------------------------
   const RENAMED = {
@@ -61,7 +61,7 @@
   // B9PartSwitch -> ModulePartVariants
   function partVariants(part, world) {
     const modules = part.nodes.filter((m) => isModule(m, "ModuleB9PartSwitch"));
-    if (!modules.length) return null;
+    if (!modules.length || pluginClasses.has("ModuleB9PartSwitch")) return null;
     const clothes = wardrobe(part, world.modelOf), moved = (s) => s.nodes.some((c) => c.name === "TRANSFORM" && c.vals.some(([k, v]) => /Offset$/.test(k) && v.split(",").some((x) => number(x) !== (k === "scaleOffset" ? 1 : 0))));
     const switches = modules.map((m) => {
       const subs = m.nodes.filter((c) => c.name === "SUBTYPE");
@@ -183,7 +183,7 @@
     return hidden;
   }
 
-  // Mod sounds are not imported, and some plume effects belong to a plugin.
+  // Mod sounds are only there for mods whose plugin runs, and some plume effects belong to a plugin.
   const INTAKE = (part) => part.nodes.some((m) => m.name === "MODULE" && m.nodes.some((p) => p.name === "PROPELLANT" && MM.value(p, "name") === "IntakeAir"));
   const isEngine = (m) => m.name === "MODULE" && /^ModuleEngines/.test(MM.value(m, "name") || "");
   function stockEffects(part) {
@@ -192,7 +192,7 @@
     const visit = (n, event) => {
       if (/^MODEL_MULTI_PARTICLE_PERSIST$/.test(n.name)) n.name = "MODEL_MULTI_PARTICLE";
       if (/PARTICLE/.test(n.name) && !/SHURIKEN/.test(n.name)) plume = true;
-      if (/^AUDIO/.test(n.name)) for (const v of n.vals) if (v[0] === "clip" && v[1].includes("/") && !/^squad/i.test(v[1])) {
+      if (/^AUDIO/.test(n.name)) for (const v of n.vals) if (v[0] === "clip" && v[1].includes("/") && !/^squad/i.test(v[1]) && !ownSounds.has(v[1].trim().toLowerCase())) {
         v[1] = /flameout|disengage|shutdown|fail/i.test(event) ? "sound_explosion_low" : /engage|ignit|start/i.test(event) ? "sound_vent_medium" : jet ? "sound_jet_deep" : /rcs/i.test(event) || !part.nodes.some(isEngine) ? "sound_rocket_mini" : big ? "sound_rocket_hard" : "sound_rocket_spurts";
       }
       for (const c of n.nodes) visit(c, /^(AUDIO|PREFAB_|MODEL_)/.test(c.name) ? event : c.name);
@@ -246,9 +246,9 @@
     for (const m of part.nodes) if (isEngine(m)) for (const v of m.vals) if (v[0] === "EngineType" && !ENGINE_TYPES.test(v[1].trim()))
       v[1] = /^mono/i.test(v[1]) ? "MonoProp" : /^elec/i.test(v[1]) ? "Electric" : /^solid/i.test(v[1]) ? "SolidBooster" : "Generic";
     part.nodes = part.nodes.filter((r) => r.name !== "RESOURCE" || world.fuels.has(MM.value(r, "name")));
-    for (const m of part.nodes) if (m.name === "MODULE") { const name = m.vals.find((v) => v[0] === "name"); if (name && RENAMED[name[1]]) name[1] = RENAMED[name[1]]; }
+    for (const m of part.nodes) if (m.name === "MODULE") { const name = m.vals.find((v) => v[0] === "name"); if (name && RENAMED[name[1]] && !pluginClasses.has(name[1])) name[1] = RENAMED[name[1]]; }
     const hidden = new Set([...(partVariants(part, world) || []), ...listSwitches(part, world)]);
-    part.nodes = part.nodes.filter((m) => m.name !== "MODULE" || !FUEL_SWITCHES.has(MM.value(m, "name")));
+    part.nodes = part.nodes.filter((m) => m.name !== "MODULE" || !FUEL_SWITCHES.has(MM.value(m, "name")) || pluginClasses.has(MM.value(m, "name")));
     if (part.extraCost) setValue(part, "cost", round(number(MM.value(part, "cost")) + part.extraCost));
     delete part.extraCost;
     return hidden;

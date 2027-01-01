@@ -72,6 +72,10 @@ Every zip was changed in January 2027 to make it smaller. Plugins, source code a
 
 Is one of these yours, and would you like it gone? Open an issue and it will be taken out.
 
+## Helper mods
+
+Many plugins ask for Module Manager, Toolbar Controller, Click Through Blocker, KSP_Log or SpaceTux Library. `src/plugins/extras/` has small stand-ins with the same function names, so that those plugins start. They were written from scratch for this project and hold no code of the originals. Whoever imports the real one gets the real one, except Module Manager, whose work the script does itself.
+
 ## Mods you import
 
 Some mods may not be copied, such as ReStock and the Near Future mods. The list only links to them. You download them from their own pages, and they stay in your browser.

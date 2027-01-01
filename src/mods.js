@@ -72,22 +72,41 @@
     };
     // Paths inside GameData, or everything if the zip has no GameData folder.
     // KSP itself never reads these folders. Mods keep optional patches and old parts in there.
-    const good = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes("..") && !/(^|\/)(PluginData|zDeprecated|__MACOSX)\//i.test(e.name));
+    const safe = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes("..") && !/(^|\/)(zDeprecated|__MACOSX)\//i.test(e.name));
+    const good = safe.filter((e) => !/(^|\/)PluginData\//i.test(e.name));
     const inside = (e) => /^(?:[^/]+\/)?GameData\/(.+)$/i.exec(e.name);
-    const list = good.some(inside) ? good.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
-      : good.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name }));
-    return { files: list, all: good, get };
+    const packed = good.some(inside), placed = (from) => (packed ? from.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
+      : from.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name })));
+    // forPlugins: everything a plugin may want to open by itself
+    return { files: placed(good), forPlugins: () => placed(safe).filter((e) => !/\.(dll|pdb|mdb|cs|csproj|sln|cfg|mu|dds|craft|md|zip|blend|psd|xcf)$|(^|\/)(Source|src)\//i.test(e.path) || (/PluginData\//i.test(e.path) && !/\.(dll|pdb|mdb)$/i.test(e.path))), all: good, get };
   }
 
   // "ReStock/Patches/Engine/x.cfg" -> "Engine". Other files belong to no group.
   const groupOf = (path) => { const m = /^[^/]+\/Patches\/([^/]+)\/[^/]+$/i.exec(path); return m && m[1]; };
 
-  // Changes made for a mod's own plugin, which is missing here.
+  // Plugins (.dll) only run when switched on, because translating them takes a moment at every start.
+  const pluginsOn = () => { try { return localStorage.getItem("kspwebPlugins") === "1"; } catch (_) { return false; } };
+  function setPlugins(on) {
+    try { localStorage.setItem("kspwebPlugins", on ? "1" : "0"); } catch (_) { /* a private window forgets it */ }
+    const button = document.getElementById("tbPlugins");
+    if (!button) return;
+    button.setAttribute("aria-pressed", String(on));
+    button.querySelector(".tool-label").textContent = on ? "Plugins: on" : "Plugins: off";
+  }
+  // Not worth loading: what this script does itself, what only looks for updates, and what rewrites running C# code.
+  const USELESS = /^(ModuleManager|0Harmony|HarmonyInstaller|MiniAVC|KSP-AVC|CKAN|Mono\.|System\.|UnityEngine|Assembly-CSharp)/i;
+  const IN_GAME = /^(mscorlib|netstandard|System|UnityEngine|UnityEditor|Unity\.|Mono\.|Assembly-CSharp|KSPAssets|KSPUtil|Ionic|ICSharpCode|RedShell|MechJebLib|alglib|Scale_Redist|Interstellar_Redist)/i; // also small helpers that plugins do without
+  const SOUND = /\.(ogg|wav|mp3)$/i;
+  let ownSounds = new Set(); // the sounds of mods with a running plugin, without their ending
+  const pluginsIn = (zip) => zip.files.filter((f) => /\.dll$/i.test(f.path) && !USELESS.test(f.path.split("/").pop()));
+  let pluginClasses = new Set(); // what the plugins of this start bring along
+
+  // Changes made for a mod's own plugin, when that is missing.
   function withoutPlugin(node, missing, hidden) {
     const known = [];
     for (const c of node.nodes) {
       const name = /^[%&]?MODULE$/.test(c.name) ? MM.value(c, "name") : null;
-      if (!name || KNOWN_MODULES.has(name) || REPLACED.has(name)) { known.push(c); continue; }
+      if (!name || KNOWN_MODULES.has(name) || REPLACED.has(name) || pluginClasses.has(name)) { known.push(c); continue; }
       const look = c.nodes.filter((n) => n.name === "LOOKATCONSTRAINT");
       if (name === "ModuleRestockConstraints" && look.length) {
         known.push({ name: "MODULE", vals: [["name", "FXModuleLookAtConstraint"]], nodes: look.map((n) => ({ ...n, name: "CONSTRAINTLOOKFX" })) });
@@ -143,9 +162,15 @@
         if (needs === undefined) withoutPlugin(n, missing, hidden);
       }
     }
-    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name);
-    if (!name) throw new Error(zip.all.some((f) => /\.dll$/i.test(f.name) && !/ModuleManager/i.test(f.name)) ? "this mod is only plugin code, and plugins can't run in this port." : "there are no parts or patches in this zip.");
-    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, missing: [...missing].sort() };
+    const plugins = pluginsIn(zip).map((f) => f.path), gives = new Set(), wants = new Set();
+    for (const f of pluginsIn(zip)) try {
+      const dll = Dll.read(await zip.get(f)), refs = dll.t("AssemblyRef");
+      gives.add(dll.name);
+      for (let n = 1; n <= refs.rows; n++) if (!IN_GAME.test(refs.name(n))) wants.add(refs.name(n));
+    } catch (_) { /* not C#, the log tells when the game starts */ }
+    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name) || (plugins.length && plugins[0].split("/")[0]);
+    if (!name) throw new Error("there are no parts, patches or plugins in this zip.");
+    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, plugins, gives: [...gives], wants: [...wants].filter((name) => !gives.has(name)), missing: [...missing].sort() };
     if (entry) Object.assign(mod, { id: PACK + entry.id, name: entry.name, parts: entry.parts, shrink: 0, memory: entry.memory, provides: entry.provides, needs: entry.needs, helper: !!entry.helper });
     await store("zips", "readwrite", (s) => s.put(file, mod.id));
     await saveMod(mod);
@@ -249,6 +274,26 @@
       for (const name of m.provides || []) present.add(name.toLowerCase());
     }
     for (const name of ABSENT) present.delete(name);
+    // Their plugins, each only once: mods often bring along the same helper. The newest one counts.
+    const versionOf = (dll) => { const a = dll.t("Assembly"); return a.rows ? [a.major(1), a.minor(1), a.build(1), a.revision(1)] : [0, 0, 0, 0]; };
+    const newer = (a, b) => { const k = a.findIndex((x, n) => x !== b[n]); return k >= 0 && a[k] > b[k]; };
+    const plugins = [], data = [], running = new Set(); pluginClasses = new Set();
+    if (pluginsOn()) for (const m of mods) {
+      let some = false;
+      for (const f of pluginsIn(m.zip)) {
+        const file = f.path.split("/").pop(), bytes = await m.zip.get(f);
+        try {
+          const dll = Dll.read(bytes), types = dll.t("TypeDef"), same = plugins.findIndex((p) => p.file.split("/").pop().toLowerCase() === file.toLowerCase());
+          some = true;
+          if (same >= 0) { if (!newer(versionOf(dll), versionOf(plugins[same].dll))) continue; plugins.splice(same, 1); }
+          for (let n = 1; n <= types.rows; n++) pluginClasses.add(types.name(n));
+          for (const name of [dll.name, file.replace(/\.dll$/i, "")]) present.add(name.toLowerCase());
+          plugins.push({ file: f.path, dll });
+        } catch (error) { log("plugins: " + file + " can't be used: " + error.message); }
+      }
+      if (some) running.add(m);
+      if (some) for (const f of m.zip.forPlugins()) if (f.size < 2e7) data.push([f.path, await m.zip.get(f)]);
+    }
     const taken = new Set(); // mods often bring along the same helper files
     for (const m of mods) for (const f of m.zip.files) {
       const path = f.path.toLowerCase();
@@ -282,11 +327,17 @@
         }
       }));
     };
+    // A plugin can ask for any model or texture by its name. So it gets everything, except what lies with parts that are switched off.
+    const sounds = Plugins.sounds = await unpackSounds(data);
+    ownSounds = new Set(sounds.map((s) => s.name.toLowerCase()));
+    const withParts = configs.filter((c) => c.nodes.some((n) => /^(PART|PROP|INTERNAL)\b/.test(n.name))).map((c) => folder(c.path.replace(GAMEDATA, "")).toLowerCase());
+    const forCode = [...lookup].filter(([path, { m }]) => running.has(m) && !/(^|\/)(parts|plugindata)\//.test(path) && !withParts.some((p) => path.startsWith(p))).map(([path]) => path);
     const wanted = wantedBy(configs.map((c) => ({ ...c, mod: true })), byBare);
+    for (const path of forCode) wanted.add(path);
     await load([...wanted].filter((p) => p.endsWith(".mu")));
     for (const list of uses.values()) for (const t of list) wanted.add(t);
     await load([...wanted].filter((p) => !p.endsWith(".mu")));
-    return { names: mods.map((m) => m.name), folders: new Set([...taken].map((p) => p.split("/")[0])), present, blacklist, configs, byBare, assets, uses };
+    return { names: mods.map((m) => m.name), folders: new Set([...taken].map((p) => p.split("/")[0])), present, blacklist, configs, byBare, assets, uses, plugins, data, forCode };
   }
 
   // The models and textures that these configs ask for. The rest stays in the zip.
@@ -312,7 +363,7 @@
 
   // --- launch, part 2: patch the game's configs and add the files. The game is
   // waiting inside this call, so nothing in here may be asynchronous.
-  function applyMods({ names, folders, present, blacklist, configs, byBare, assets, uses }) {
+  function applyMods({ names, folders, present, blacklist, configs, byBare, assets, uses, plugins, data, forCode }) {
     const missing = new Set(), hidden = new Set(), patches = [], files = [], raw = [];
     for (const f of Object.keys(findFile(GAMEDATA).contents)) present.add(f.toLowerCase());
 
@@ -394,11 +445,12 @@
         }
         return true;
       });
-      if (f.mod || f.nodes.some((n) => (n.patched || n.fresh) && n.name !== "PART")) f.write = true;
+      if ((f.mod && f.nodes.length) || f.nodes.some((n) => (n.patched || n.fresh) && n.name !== "PART")) f.write = true;
     }
     const out = files.filter((f) => f.write);
 
     const wanted = wantedBy(out, byBare);
+    for (const path of forCode) wanted.add(path);
     for (const path of [...wanted]) for (const t of uses.get(path) || []) wanted.add(t);
     let count = 0, size = 0;
     for (const path of wanted) {
@@ -414,6 +466,7 @@
       const bytes = new TextEncoder().encode(f.nodes.map(print).join(""));
       if (f.node) setContent(f.node, bytes); else addFile(f.path, bytes);
     }
+    for (const [path, bytes] of data) if (!SOUND.test(path) && !findFile(GAMEDATA + path)) addFile(GAMEDATA + path, bytes);
     for (const [path, bytes, asset] of raw) { addFile(GAMEDATA + path, bytes); if (asset) added.push(GAMEDATA + path); }
     if (secrets) log("mods:", secrets, "parts are in no tab, like their mods want it");
     if (broken) log("mods:", broken, "parts left out, because their model is missing");
@@ -486,11 +539,11 @@
   // Called when the launcher starts the game. "Run dependencies" are Emscripten's
   // own way to hold the start until something has loaded.
   function holdForMods(module) {
-    if (localStorage.getItem("kspwebMods") !== "1") return;
+    if (localStorage.getItem("kspwebMods") !== "1") return Promise.resolve([]);
     module.addRunDependency("kspweb-mods");
-    prepareMods((message) => note(message, 0))
-      .then((ready) => { prepared = ready; })
-      .catch(modsFailed)
+    return prepareMods((message) => note(message, 0))
+      .then((ready) => { prepared = ready; return ready ? ready.plugins : []; })
+      .catch((error) => { modsFailed(error); return []; })
       .finally(() => module.removeRunDependency("kspweb-mods"));
   }
   function modsFailed(error) {
@@ -499,6 +552,15 @@
   }
 
   let expected = null; // what the game should load, to check that it really did
+  // The game could only get sounds from the website. Those of a mod are in its zip, so the browser
+  // unpacks them here, and Plugins.addSounds gives them to the game.
+  async function unpackSounds(data) {
+    const files = data.filter(([path]) => SOUND.test(path)), room = files.length && new OfflineAudioContext(2, 1, 32000);
+    return (await Promise.all(files.map(async ([path, bytes]) => {
+      try { return { name: path.replace(SOUND, ""), buffer: await room.decodeAudioData(bytes.slice().buffer) }; } catch (_) { log("mods: the browser can't play " + path); return null; }
+    }))).filter(Boolean);
+  }
+
   function addPrepared() {
     if (!prepared) return;
     const mods = prepared; prepared = null;
@@ -557,7 +619,7 @@
     const list = skipped(), name = url.split("/").pop(), fixable = !url.startsWith("Squad") && !list.includes(url);
     if (fixable) localStorage.setItem(SKIP, JSON.stringify([...list, url]));
     log("mods: loading stopped at", url);
-    note(fixable ? "The part " + name + " stopped the game from loading. Reload the page and press Play. It will be left out." : "A mod stopped the game from loading. Reload the page and turn on “Stock parts only”, or remove the newest mod.", 0);
+    note(fixable ? "The part " + name + " stopped the game from loading. Reload the page and press Play. It will be left out." + (pluginsOn() ? " If it happens again, switch Plugins off." : "") : "A mod stopped the game from loading. Reload the page and turn on “Stock parts only”, or remove the newest mod." + (pluginsOn() ? " Switching Plugins off may help too." : ""), 0);
   }
 
   // The game names every model and part it loads.
@@ -604,6 +666,7 @@
       return b;
     }));
     const stock = el("input", { type: "checkbox", checked: stockOnly(), onchange: () => { setStockOnly(stock.checked); meter(); } });
+    const plugins = el("input", { type: "checkbox", checked: pluginsOn(), onchange: () => { setPlugins(plugins.checked); showMods("", tab); } });
     const room = el("p", { className: "kw-small", id: "kspwebModsRoom" });
     async function meter() {
       const on = (await listMods().catch(() => [])).filter((m) => m.on && !m.pictures), size = on.reduce((n, m) => n + memoryOf(m), 0), count = on.filter((m) => !m.helper).length;
@@ -615,6 +678,7 @@
       el("div", { className: "kw-box" + (tab === "catalog" ? " kw-wide" : "") },
         el("h2", { textContent: "My mods" }), tabs,
         el("label", { className: "kw-stock" }, stock, el("span", {}, el("strong", { textContent: "Stock parts only" }), " for the fastest loading. Your mods stay installed.")),
+        el("label", { className: "kw-stock" }, plugins, el("span", {}, el("strong", { textContent: "Run plugins" }), " (experimental). Runs the code of imported mods. Starting takes longer.")),
         body, status, room,
         el("div", { className: "kw-row kw-end" },
           el("button", { textContent: "Import ZIP...", disabled: !mods, onclick: () => document.getElementById("zipPicker").click() }),
@@ -632,7 +696,8 @@
 
   function installedList(mods, changed) {
     const change = async (mod, key, value) => { mod[key] = value; await saveMod(mod); changed(); };
-    if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. Mods that are mostly plugin code won't work.");
+    const lacks = (mod, all) => (pluginsOn() ? (mod.wants || []).filter((name) => !all.some((m) => m.on && (m.gives || []).includes(name))) : []);
+    if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. If the mod has a plugin (.dll), also turn on “Run plugins”.");
     return el("ul", {}, ...mods.map((mod) => {
       const box = el("input", { type: "checkbox", checked: mod.on, onchange: () => change(mod, "on", box.checked) });
       const size = el("select", { onchange: () => change(mod, "shrink", +size.value) },
@@ -648,7 +713,9 @@
             const g = el("input", { type: "checkbox", checked: mod.groups[name], onchange: () => { mod.groups[name] = g.checked; saveMod(mod); } });
             return el("label", {}, g, name.replace(/([a-z])([A-Z])/g, "$1 $2"));
           }))) : "",
-        mod.missing.length ? el("details", {}, el("summary", { textContent: "Some features need plugin code and won't work (" + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
+        (mod.plugins || []).length ? el("p", { className: "kw-small", textContent: (pluginsOn() ? "Its plugin will run: " : "Its plugin is off: ") + mod.plugins.map((f) => f.split("/").pop()).join(", ") + (pluginsOn() ? "" : ". Turn on “Run plugins” to use it.") }) : "",
+        lacks(mod, mods).length ? el("p", { className: "kw-small", textContent: "Its plugin also wants " + lacks(mod, mods).join(", ") + ". Without that, some of it may not work." }) : "",
+        mod.missing.length && !(pluginsOn() && (mod.plugins || []).length) ? el("details", {}, el("summary", { textContent: ((mod.plugins || []).length ? "Some features need its plugin (" : "Some features need plugin code and won't work (") + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
     }));
   }
 
@@ -679,7 +746,11 @@
     const stock = el("button", { className: "tool", id: "tbStockOnly", title: "Start without part mods. Your mods stay installed.", onclick: () => { setStockOnly(!stockOnly()); if (document.getElementById("kspwebMods")) showMods(); } });
     stock.innerHTML = '<svg viewBox="0 0 24 24"><path d="M13 2L5 13h6l-1 9 8-12h-6z" fill="#ffd257" stroke="#333"/></svg><span class="tool-label"></span>';
     button.after(stock);
+    const plugins = el("button", { className: "tool", id: "tbPlugins", title: "Run the code (.dll) of imported mods. Starting takes longer.", onclick: () => { setPlugins(!pluginsOn()); if (document.getElementById("kspwebMods")) showMods(); } });
+    plugins.innerHTML = '<svg viewBox="0 0 24 24"><path d="M8 2v6M16 2v6" stroke="#333" stroke-width="2"/><path d="M5 8h14v4a7 7 0 0 1-14 0z" fill="#9fd08a" stroke="#333"/><path d="M12 19v4" stroke="#333" stroke-width="2"/></svg><span class="tool-label"></span>';
+    stock.after(plugins);
     setStockOnly(stockOnly());
+    setPlugins(pluginsOn());
     document.head.append(el("style", { textContent: `
       #kspwebMods { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #222; }
       #kspwebMods .kw-box { display: flex; flex-direction: column; width: min(640px, 92vw); max-height: 90vh; overflow: hidden; box-sizing: border-box; padding: 20px; background: #f0f0f0; border: 1px solid #888; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }

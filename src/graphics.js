@@ -44,10 +44,12 @@
 
   // Parts are loaded before the menu shows up, so this needs a fresh start.
   function stockChoice() {
-    const before = stockOnly(), box = el("input", { type: "checkbox", checked: before, onchange: () => { setStockOnly(box.checked); again.hidden = !gameModule || box.checked === before; } });
+    const before = [stockOnly(), pluginsOn()], changed = () => { again.hidden = !gameModule || (stock.checked === before[0] && plugins.checked === before[1]); };
+    const stock = el("input", { type: "checkbox", checked: before[0], onchange: () => { setStockOnly(stock.checked); changed(); } });
+    const plugins = el("input", { type: "checkbox", checked: before[1], onchange: () => { setPlugins(plugins.checked); changed(); } });
     const again = el("div", { hidden: true }, el("p", { className: "kw-small", textContent: "This counts from the next start. Save your flight first." }),
       el("div", { className: "kw-buttons" }, el("button", { textContent: "Restart the game", onclick: () => location.reload() })));
-    return el("div", {}, el("label", { className: "kw-check" }, box, "Stock parts only (loads faster)"), again);
+    return el("div", {}, el("label", { className: "kw-check" }, stock, "Stock parts only (loads faster)"), el("label", { className: "kw-check" }, plugins, "Run plugins (loads slower)"), again);
   }
 
   let graphicsWindow = null, openedWithTab = false;

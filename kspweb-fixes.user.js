@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.9.0
+// @version      0.10.0
 // @license      GPL-3.0-only
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
@@ -226,7 +226,8 @@
     if (!/Build\.loader\.js/.test((e.target && e.target.src) || "")) return;
     const create = window.createUnityInstance;
     window.createUnityInstance = (canvasEl, config, onProgress) => {
-      config.preRun = [(m) => { gameModule = m; holdForMods(m); }].concat(config.preRun || []);
+      Plugins.decide();
+      config.preRun = [(m) => { gameModule = m; Plugins.prepare(m, holdForMods(m)); }].concat(config.preRun || []);
       return create(canvasEl, config, onProgress);
     };
   }, true);
@@ -371,6 +372,11 @@
       attempt("drag fix", fixDrag);
       attempt("cloud fix", keepClouds);
       attempt("mods", addPrepared);
+      attempt("plugins", Plugins.showFiles);
+    } else if (line.includes("AssemblyLoader: Loading assemblies")) { // the game looks for mods with a plugin
+      attempt("plugins", Plugins.register);
+    } else if (line.includes("[ModuleManager] The files are loaded")) {
+      attempt("sounds", Plugins.addSounds);
     } else if (line.includes("[KSPWeb] Reclaimed")) { // everything loaded, files deleted
       attempt("cloud fix", restoreClouds);
       attempt("mods", forgetAdded);
@@ -426,8 +432,12 @@
       // Work on the stream, so the browser can still compile while downloading.
       // The end of each piece is kept back in case a pattern crosses the edge.
       let kept = new Uint8Array(0);
+      const open = Plugins.on ? Plugins.opener() : (piece) => piece;
+      if (Plugins.on) imports = Plugins.watchErrors(imports);
       const patched = response.body.pipeThrough(new TransformStream({
-        transform(piece, out) {
+        transform(part, out) {
+          const piece = open(part);
+          if (!piece.length) return;
           const bytes = new Uint8Array(kept.length + piece.length);
           bytes.set(kept);
           bytes.set(piece, kept.length);
@@ -441,7 +451,9 @@
           for (const p of CODE_PATCHES) log(p.name + ":", p.hits === 1 ? "game code patched" : "not patched, found " + p.hits + " matches");
         },
       }));
-      return instantiateStreaming.call(WebAssembly, new Response(patched, { headers: { "Content-Type": "application/wasm" } }), imports);
+      const game = await instantiateStreaming.call(WebAssembly, new Response(patched, { headers: { "Content-Type": "application/wasm" } }), imports);
+      Plugins.started(game.instance);
+      return game;
     };
   }
 
@@ -833,8 +845,8 @@
   // ---------------------------------------------------------------------------
   // Stand-ins for the plugins most part mods need
   //
-  // Plugin code can't run here, but much of what it does can be said with the
-  // game's own modules. B9PartSwitch's subtypes become the game's part variants,
+  // With "Plugins" switched off no mod code runs, but much of what it does can be
+  // said with the game's own modules. B9PartSwitch's subtypes become the game's part variants,
   // and every tank gets the fuel its default subtype would have.
   // ---------------------------------------------------------------------------
   const RENAMED = {
@@ -893,7 +905,7 @@
   // B9PartSwitch -> ModulePartVariants
   function partVariants(part, world) {
     const modules = part.nodes.filter((m) => isModule(m, "ModuleB9PartSwitch"));
-    if (!modules.length) return null;
+    if (!modules.length || pluginClasses.has("ModuleB9PartSwitch")) return null;
     const clothes = wardrobe(part, world.modelOf), moved = (s) => s.nodes.some((c) => c.name === "TRANSFORM" && c.vals.some(([k, v]) => /Offset$/.test(k) && v.split(",").some((x) => number(x) !== (k === "scaleOffset" ? 1 : 0))));
     const switches = modules.map((m) => {
       const subs = m.nodes.filter((c) => c.name === "SUBTYPE");
@@ -1015,7 +1027,7 @@
     return hidden;
   }
 
-  // Mod sounds are not imported, and some plume effects belong to a plugin.
+  // Mod sounds are only there for mods whose plugin runs, and some plume effects belong to a plugin.
   const INTAKE = (part) => part.nodes.some((m) => m.name === "MODULE" && m.nodes.some((p) => p.name === "PROPELLANT" && MM.value(p, "name") === "IntakeAir"));
   const isEngine = (m) => m.name === "MODULE" && /^ModuleEngines/.test(MM.value(m, "name") || "");
   function stockEffects(part) {
@@ -1024,7 +1036,7 @@
     const visit = (n, event) => {
       if (/^MODEL_MULTI_PARTICLE_PERSIST$/.test(n.name)) n.name = "MODEL_MULTI_PARTICLE";
       if (/PARTICLE/.test(n.name) && !/SHURIKEN/.test(n.name)) plume = true;
-      if (/^AUDIO/.test(n.name)) for (const v of n.vals) if (v[0] === "clip" && v[1].includes("/") && !/^squad/i.test(v[1])) {
+      if (/^AUDIO/.test(n.name)) for (const v of n.vals) if (v[0] === "clip" && v[1].includes("/") && !/^squad/i.test(v[1]) && !ownSounds.has(v[1].trim().toLowerCase())) {
         v[1] = /flameout|disengage|shutdown|fail/i.test(event) ? "sound_explosion_low" : /engage|ignit|start/i.test(event) ? "sound_vent_medium" : jet ? "sound_jet_deep" : /rcs/i.test(event) || !part.nodes.some(isEngine) ? "sound_rocket_mini" : big ? "sound_rocket_hard" : "sound_rocket_spurts";
       }
       for (const c of n.nodes) visit(c, /^(AUDIO|PREFAB_|MODEL_)/.test(c.name) ? event : c.name);
@@ -1078,9 +1090,9 @@
     for (const m of part.nodes) if (isEngine(m)) for (const v of m.vals) if (v[0] === "EngineType" && !ENGINE_TYPES.test(v[1].trim()))
       v[1] = /^mono/i.test(v[1]) ? "MonoProp" : /^elec/i.test(v[1]) ? "Electric" : /^solid/i.test(v[1]) ? "SolidBooster" : "Generic";
     part.nodes = part.nodes.filter((r) => r.name !== "RESOURCE" || world.fuels.has(MM.value(r, "name")));
-    for (const m of part.nodes) if (m.name === "MODULE") { const name = m.vals.find((v) => v[0] === "name"); if (name && RENAMED[name[1]]) name[1] = RENAMED[name[1]]; }
+    for (const m of part.nodes) if (m.name === "MODULE") { const name = m.vals.find((v) => v[0] === "name"); if (name && RENAMED[name[1]] && !pluginClasses.has(name[1])) name[1] = RENAMED[name[1]]; }
     const hidden = new Set([...(partVariants(part, world) || []), ...listSwitches(part, world)]);
-    part.nodes = part.nodes.filter((m) => m.name !== "MODULE" || !FUEL_SWITCHES.has(MM.value(m, "name")));
+    part.nodes = part.nodes.filter((m) => m.name !== "MODULE" || !FUEL_SWITCHES.has(MM.value(m, "name")) || pluginClasses.has(MM.value(m, "name")));
     if (part.extraCost) setValue(part, "cost", round(number(MM.value(part, "cost")) + part.extraCost));
     delete part.extraCost;
     return hidden;
@@ -1181,22 +1193,41 @@
     };
     // Paths inside GameData, or everything if the zip has no GameData folder.
     // KSP itself never reads these folders. Mods keep optional patches and old parts in there.
-    const good = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes("..") && !/(^|\/)(PluginData|zDeprecated|__MACOSX)\//i.test(e.name));
+    const safe = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes("..") && !/(^|\/)(zDeprecated|__MACOSX)\//i.test(e.name));
+    const good = safe.filter((e) => !/(^|\/)PluginData\//i.test(e.name));
     const inside = (e) => /^(?:[^/]+\/)?GameData\/(.+)$/i.exec(e.name);
-    const list = good.some(inside) ? good.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
-      : good.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name }));
-    return { files: list, all: good, get };
+    const packed = good.some(inside), placed = (from) => (packed ? from.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
+      : from.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name })));
+    // forPlugins: everything a plugin may want to open by itself
+    return { files: placed(good), forPlugins: () => placed(safe).filter((e) => !/\.(dll|pdb|mdb|cs|csproj|sln|cfg|mu|dds|craft|md|zip|blend|psd|xcf)$|(^|\/)(Source|src)\//i.test(e.path) || (/PluginData\//i.test(e.path) && !/\.(dll|pdb|mdb)$/i.test(e.path))), all: good, get };
   }
 
   // "ReStock/Patches/Engine/x.cfg" -> "Engine". Other files belong to no group.
   const groupOf = (path) => { const m = /^[^/]+\/Patches\/([^/]+)\/[^/]+$/i.exec(path); return m && m[1]; };
 
-  // Changes made for a mod's own plugin, which is missing here.
+  // Plugins (.dll) only run when switched on, because translating them takes a moment at every start.
+  const pluginsOn = () => { try { return localStorage.getItem("kspwebPlugins") === "1"; } catch (_) { return false; } };
+  function setPlugins(on) {
+    try { localStorage.setItem("kspwebPlugins", on ? "1" : "0"); } catch (_) { /* a private window forgets it */ }
+    const button = document.getElementById("tbPlugins");
+    if (!button) return;
+    button.setAttribute("aria-pressed", String(on));
+    button.querySelector(".tool-label").textContent = on ? "Plugins: on" : "Plugins: off";
+  }
+  // Not worth loading: what this script does itself, what only looks for updates, and what rewrites running C# code.
+  const USELESS = /^(ModuleManager|0Harmony|HarmonyInstaller|MiniAVC|KSP-AVC|CKAN|Mono\.|System\.|UnityEngine|Assembly-CSharp)/i;
+  const IN_GAME = /^(mscorlib|netstandard|System|UnityEngine|UnityEditor|Unity\.|Mono\.|Assembly-CSharp|KSPAssets|KSPUtil|Ionic|ICSharpCode|RedShell|MechJebLib|alglib|Scale_Redist|Interstellar_Redist)/i; // also small helpers that plugins do without
+  const SOUND = /\.(ogg|wav|mp3)$/i;
+  let ownSounds = new Set(); // the sounds of mods with a running plugin, without their ending
+  const pluginsIn = (zip) => zip.files.filter((f) => /\.dll$/i.test(f.path) && !USELESS.test(f.path.split("/").pop()));
+  let pluginClasses = new Set(); // what the plugins of this start bring along
+
+  // Changes made for a mod's own plugin, when that is missing.
   function withoutPlugin(node, missing, hidden) {
     const known = [];
     for (const c of node.nodes) {
       const name = /^[%&]?MODULE$/.test(c.name) ? MM.value(c, "name") : null;
-      if (!name || KNOWN_MODULES.has(name) || REPLACED.has(name)) { known.push(c); continue; }
+      if (!name || KNOWN_MODULES.has(name) || REPLACED.has(name) || pluginClasses.has(name)) { known.push(c); continue; }
       const look = c.nodes.filter((n) => n.name === "LOOKATCONSTRAINT");
       if (name === "ModuleRestockConstraints" && look.length) {
         known.push({ name: "MODULE", vals: [["name", "FXModuleLookAtConstraint"]], nodes: look.map((n) => ({ ...n, name: "CONSTRAINTLOOKFX" })) });
@@ -1252,9 +1283,15 @@
         if (needs === undefined) withoutPlugin(n, missing, hidden);
       }
     }
-    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name);
-    if (!name) throw new Error(zip.all.some((f) => /\.dll$/i.test(f.name) && !/ModuleManager/i.test(f.name)) ? "this mod is only plugin code, and plugins can't run in this port." : "there are no parts or patches in this zip.");
-    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, missing: [...missing].sort() };
+    const plugins = pluginsIn(zip).map((f) => f.path), gives = new Set(), wants = new Set();
+    for (const f of pluginsIn(zip)) try {
+      const dll = Dll.read(await zip.get(f)), refs = dll.t("AssemblyRef");
+      gives.add(dll.name);
+      for (let n = 1; n <= refs.rows; n++) if (!IN_GAME.test(refs.name(n))) wants.add(refs.name(n));
+    } catch (_) { /* not C#, the log tells when the game starts */ }
+    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name) || (plugins.length && plugins[0].split("/")[0]);
+    if (!name) throw new Error("there are no parts, patches or plugins in this zip.");
+    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, plugins, gives: [...gives], wants: [...wants].filter((name) => !gives.has(name)), missing: [...missing].sort() };
     if (entry) Object.assign(mod, { id: PACK + entry.id, name: entry.name, parts: entry.parts, shrink: 0, memory: entry.memory, provides: entry.provides, needs: entry.needs, helper: !!entry.helper });
     await store("zips", "readwrite", (s) => s.put(file, mod.id));
     await saveMod(mod);
@@ -1358,6 +1395,26 @@
       for (const name of m.provides || []) present.add(name.toLowerCase());
     }
     for (const name of ABSENT) present.delete(name);
+    // Their plugins, each only once: mods often bring along the same helper. The newest one counts.
+    const versionOf = (dll) => { const a = dll.t("Assembly"); return a.rows ? [a.major(1), a.minor(1), a.build(1), a.revision(1)] : [0, 0, 0, 0]; };
+    const newer = (a, b) => { const k = a.findIndex((x, n) => x !== b[n]); return k >= 0 && a[k] > b[k]; };
+    const plugins = [], data = [], running = new Set(); pluginClasses = new Set();
+    if (pluginsOn()) for (const m of mods) {
+      let some = false;
+      for (const f of pluginsIn(m.zip)) {
+        const file = f.path.split("/").pop(), bytes = await m.zip.get(f);
+        try {
+          const dll = Dll.read(bytes), types = dll.t("TypeDef"), same = plugins.findIndex((p) => p.file.split("/").pop().toLowerCase() === file.toLowerCase());
+          some = true;
+          if (same >= 0) { if (!newer(versionOf(dll), versionOf(plugins[same].dll))) continue; plugins.splice(same, 1); }
+          for (let n = 1; n <= types.rows; n++) pluginClasses.add(types.name(n));
+          for (const name of [dll.name, file.replace(/\.dll$/i, "")]) present.add(name.toLowerCase());
+          plugins.push({ file: f.path, dll });
+        } catch (error) { log("plugins: " + file + " can't be used: " + error.message); }
+      }
+      if (some) running.add(m);
+      if (some) for (const f of m.zip.forPlugins()) if (f.size < 2e7) data.push([f.path, await m.zip.get(f)]);
+    }
     const taken = new Set(); // mods often bring along the same helper files
     for (const m of mods) for (const f of m.zip.files) {
       const path = f.path.toLowerCase();
@@ -1391,11 +1448,17 @@
         }
       }));
     };
+    // A plugin can ask for any model or texture by its name. So it gets everything, except what lies with parts that are switched off.
+    const sounds = Plugins.sounds = await unpackSounds(data);
+    ownSounds = new Set(sounds.map((s) => s.name.toLowerCase()));
+    const withParts = configs.filter((c) => c.nodes.some((n) => /^(PART|PROP|INTERNAL)\b/.test(n.name))).map((c) => folder(c.path.replace(GAMEDATA, "")).toLowerCase());
+    const forCode = [...lookup].filter(([path, { m }]) => running.has(m) && !/(^|\/)(parts|plugindata)\//.test(path) && !withParts.some((p) => path.startsWith(p))).map(([path]) => path);
     const wanted = wantedBy(configs.map((c) => ({ ...c, mod: true })), byBare);
+    for (const path of forCode) wanted.add(path);
     await load([...wanted].filter((p) => p.endsWith(".mu")));
     for (const list of uses.values()) for (const t of list) wanted.add(t);
     await load([...wanted].filter((p) => !p.endsWith(".mu")));
-    return { names: mods.map((m) => m.name), folders: new Set([...taken].map((p) => p.split("/")[0])), present, blacklist, configs, byBare, assets, uses };
+    return { names: mods.map((m) => m.name), folders: new Set([...taken].map((p) => p.split("/")[0])), present, blacklist, configs, byBare, assets, uses, plugins, data, forCode };
   }
 
   // The models and textures that these configs ask for. The rest stays in the zip.
@@ -1421,7 +1484,7 @@
 
   // --- launch, part 2: patch the game's configs and add the files. The game is
   // waiting inside this call, so nothing in here may be asynchronous.
-  function applyMods({ names, folders, present, blacklist, configs, byBare, assets, uses }) {
+  function applyMods({ names, folders, present, blacklist, configs, byBare, assets, uses, plugins, data, forCode }) {
     const missing = new Set(), hidden = new Set(), patches = [], files = [], raw = [];
     for (const f of Object.keys(findFile(GAMEDATA).contents)) present.add(f.toLowerCase());
 
@@ -1503,11 +1566,12 @@
         }
         return true;
       });
-      if (f.mod || f.nodes.some((n) => (n.patched || n.fresh) && n.name !== "PART")) f.write = true;
+      if ((f.mod && f.nodes.length) || f.nodes.some((n) => (n.patched || n.fresh) && n.name !== "PART")) f.write = true;
     }
     const out = files.filter((f) => f.write);
 
     const wanted = wantedBy(out, byBare);
+    for (const path of forCode) wanted.add(path);
     for (const path of [...wanted]) for (const t of uses.get(path) || []) wanted.add(t);
     let count = 0, size = 0;
     for (const path of wanted) {
@@ -1523,6 +1587,7 @@
       const bytes = new TextEncoder().encode(f.nodes.map(print).join(""));
       if (f.node) setContent(f.node, bytes); else addFile(f.path, bytes);
     }
+    for (const [path, bytes] of data) if (!SOUND.test(path) && !findFile(GAMEDATA + path)) addFile(GAMEDATA + path, bytes);
     for (const [path, bytes, asset] of raw) { addFile(GAMEDATA + path, bytes); if (asset) added.push(GAMEDATA + path); }
     if (secrets) log("mods:", secrets, "parts are in no tab, like their mods want it");
     if (broken) log("mods:", broken, "parts left out, because their model is missing");
@@ -1595,11 +1660,11 @@
   // Called when the launcher starts the game. "Run dependencies" are Emscripten's
   // own way to hold the start until something has loaded.
   function holdForMods(module) {
-    if (localStorage.getItem("kspwebMods") !== "1") return;
+    if (localStorage.getItem("kspwebMods") !== "1") return Promise.resolve([]);
     module.addRunDependency("kspweb-mods");
-    prepareMods((message) => note(message, 0))
-      .then((ready) => { prepared = ready; })
-      .catch(modsFailed)
+    return prepareMods((message) => note(message, 0))
+      .then((ready) => { prepared = ready; return ready ? ready.plugins : []; })
+      .catch((error) => { modsFailed(error); return []; })
       .finally(() => module.removeRunDependency("kspweb-mods"));
   }
   function modsFailed(error) {
@@ -1608,6 +1673,15 @@
   }
 
   let expected = null; // what the game should load, to check that it really did
+  // The game could only get sounds from the website. Those of a mod are in its zip, so the browser
+  // unpacks them here, and Plugins.addSounds gives them to the game.
+  async function unpackSounds(data) {
+    const files = data.filter(([path]) => SOUND.test(path)), room = files.length && new OfflineAudioContext(2, 1, 32000);
+    return (await Promise.all(files.map(async ([path, bytes]) => {
+      try { return { name: path.replace(SOUND, ""), buffer: await room.decodeAudioData(bytes.slice().buffer) }; } catch (_) { log("mods: the browser can't play " + path); return null; }
+    }))).filter(Boolean);
+  }
+
   function addPrepared() {
     if (!prepared) return;
     const mods = prepared; prepared = null;
@@ -1666,7 +1740,7 @@
     const list = skipped(), name = url.split("/").pop(), fixable = !url.startsWith("Squad") && !list.includes(url);
     if (fixable) localStorage.setItem(SKIP, JSON.stringify([...list, url]));
     log("mods: loading stopped at", url);
-    note(fixable ? "The part " + name + " stopped the game from loading. Reload the page and press Play. It will be left out." : "A mod stopped the game from loading. Reload the page and turn on “Stock parts only”, or remove the newest mod.", 0);
+    note(fixable ? "The part " + name + " stopped the game from loading. Reload the page and press Play. It will be left out." + (pluginsOn() ? " If it happens again, switch Plugins off." : "") : "A mod stopped the game from loading. Reload the page and turn on “Stock parts only”, or remove the newest mod." + (pluginsOn() ? " Switching Plugins off may help too." : ""), 0);
   }
 
   // The game names every model and part it loads.
@@ -1713,6 +1787,7 @@
       return b;
     }));
     const stock = el("input", { type: "checkbox", checked: stockOnly(), onchange: () => { setStockOnly(stock.checked); meter(); } });
+    const plugins = el("input", { type: "checkbox", checked: pluginsOn(), onchange: () => { setPlugins(plugins.checked); showMods("", tab); } });
     const room = el("p", { className: "kw-small", id: "kspwebModsRoom" });
     async function meter() {
       const on = (await listMods().catch(() => [])).filter((m) => m.on && !m.pictures), size = on.reduce((n, m) => n + memoryOf(m), 0), count = on.filter((m) => !m.helper).length;
@@ -1724,6 +1799,7 @@
       el("div", { className: "kw-box" + (tab === "catalog" ? " kw-wide" : "") },
         el("h2", { textContent: "My mods" }), tabs,
         el("label", { className: "kw-stock" }, stock, el("span", {}, el("strong", { textContent: "Stock parts only" }), " for the fastest loading. Your mods stay installed.")),
+        el("label", { className: "kw-stock" }, plugins, el("span", {}, el("strong", { textContent: "Run plugins" }), " (experimental). Runs the code of imported mods. Starting takes longer.")),
         body, status, room,
         el("div", { className: "kw-row kw-end" },
           el("button", { textContent: "Import ZIP...", disabled: !mods, onclick: () => document.getElementById("zipPicker").click() }),
@@ -1741,7 +1817,8 @@
 
   function installedList(mods, changed) {
     const change = async (mod, key, value) => { mod[key] = value; await saveMod(mod); changed(); };
-    if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. Mods that are mostly plugin code won't work.");
+    const lacks = (mod, all) => (pluginsOn() ? (mod.wants || []).filter((name) => !all.some((m) => m.on && (m.gives || []).includes(name))) : []);
+    if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. If the mod has a plugin (.dll), also turn on “Run plugins”.");
     return el("ul", {}, ...mods.map((mod) => {
       const box = el("input", { type: "checkbox", checked: mod.on, onchange: () => change(mod, "on", box.checked) });
       const size = el("select", { onchange: () => change(mod, "shrink", +size.value) },
@@ -1757,7 +1834,9 @@
             const g = el("input", { type: "checkbox", checked: mod.groups[name], onchange: () => { mod.groups[name] = g.checked; saveMod(mod); } });
             return el("label", {}, g, name.replace(/([a-z])([A-Z])/g, "$1 $2"));
           }))) : "",
-        mod.missing.length ? el("details", {}, el("summary", { textContent: "Some features need plugin code and won't work (" + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
+        (mod.plugins || []).length ? el("p", { className: "kw-small", textContent: (pluginsOn() ? "Its plugin will run: " : "Its plugin is off: ") + mod.plugins.map((f) => f.split("/").pop()).join(", ") + (pluginsOn() ? "" : ". Turn on “Run plugins” to use it.") }) : "",
+        lacks(mod, mods).length ? el("p", { className: "kw-small", textContent: "Its plugin also wants " + lacks(mod, mods).join(", ") + ". Without that, some of it may not work." }) : "",
+        mod.missing.length && !(pluginsOn() && (mod.plugins || []).length) ? el("details", {}, el("summary", { textContent: ((mod.plugins || []).length ? "Some features need its plugin (" : "Some features need plugin code and won't work (") + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
     }));
   }
 
@@ -1788,7 +1867,11 @@
     const stock = el("button", { className: "tool", id: "tbStockOnly", title: "Start without part mods. Your mods stay installed.", onclick: () => { setStockOnly(!stockOnly()); if (document.getElementById("kspwebMods")) showMods(); } });
     stock.innerHTML = '<svg viewBox="0 0 24 24"><path d="M13 2L5 13h6l-1 9 8-12h-6z" fill="#ffd257" stroke="#333"/></svg><span class="tool-label"></span>';
     button.after(stock);
+    const plugins = el("button", { className: "tool", id: "tbPlugins", title: "Run the code (.dll) of imported mods. Starting takes longer.", onclick: () => { setPlugins(!pluginsOn()); if (document.getElementById("kspwebMods")) showMods(); } });
+    plugins.innerHTML = '<svg viewBox="0 0 24 24"><path d="M8 2v6M16 2v6" stroke="#333" stroke-width="2"/><path d="M5 8h14v4a7 7 0 0 1-14 0z" fill="#9fd08a" stroke="#333"/><path d="M12 19v4" stroke="#333" stroke-width="2"/></svg><span class="tool-label"></span>';
+    stock.after(plugins);
     setStockOnly(stockOnly());
+    setPlugins(pluginsOn());
     document.head.append(el("style", { textContent: `
       #kspwebMods { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #222; }
       #kspwebMods .kw-box { display: flex; flex-direction: column; width: min(640px, 92vw); max-height: 90vh; overflow: hidden; box-sizing: border-box; padding: 20px; background: #f0f0f0; border: 1px solid #888; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
@@ -1810,6 +1893,1945 @@
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", addModsButton);
   else addModsButton();
+
+  // ---------------------------------------------------------------------------
+  // Reading a plugin (.dll)
+  //
+  // A plugin is C# that was compiled for an imaginary computer. The file holds
+  // tables with every class, field and function in it, and the instructions of
+  // each function. The layout is in the ECMA-335 standard, part II.
+  // ---------------------------------------------------------------------------
+  const Dll = (() => {
+    const utf8 = new TextDecoder(), utf16 = new TextDecoder("utf-16le");
+    const TABLE = { Module: 0, TypeRef: 1, TypeDef: 2, Field: 4, MethodDef: 6, Param: 8, InterfaceImpl: 9, MemberRef: 10, Constant: 11, CustomAttribute: 12, FieldMarshal: 13, DeclSecurity: 14, ClassLayout: 15, FieldLayout: 16, StandAloneSig: 17, EventMap: 18, Event: 20, PropertyMap: 21, Property: 23, MethodSemantics: 24, MethodImpl: 25, ModuleRef: 26, TypeSpec: 27, ImplMap: 28, FieldRVA: 29, Assembly: 32, AssemblyRef: 35, File: 38, ExportedType: 39, ManifestResource: 40, NestedClass: 41, GenericParam: 42, MethodSpec: 43, GenericParamConstraint: 44 };
+    // What each column of a table is: 2 or 4 bytes, s(tring) g(uid) b(lob), the
+    // number of a row in one table, or a mix of tables that shares its low bits.
+    const MIX = {
+      TypeDefOrRef: [2, 1, 27], HasConstant: [4, 8, 23], HasCustomAttribute: [6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20, 17, 26, 27, 32, 35, 38, 39, 40, 42, 44, 43], HasFieldMarshal: [4, 8], HasDeclSecurity: [2, 6, 32],
+      MemberRefParent: [2, 1, 26, 6, 27], HasSemantics: [20, 23], MethodDefOrRef: [6, 10], MemberForwarded: [4, 6], Implementation: [38, 35, 39], CustomAttributeType: [-1, -1, 6, 10, -1], ResolutionScope: [0, 26, 35, 1], TypeOrMethodDef: [2, 6],
+    };
+    const MIX_BITS = { TypeDefOrRef: 2, HasConstant: 2, HasCustomAttribute: 5, HasFieldMarshal: 1, HasDeclSecurity: 2, MemberRefParent: 3, HasSemantics: 1, MethodDefOrRef: 1, MemberForwarded: 1, Implementation: 2, CustomAttributeType: 3, ResolutionScope: 2, TypeOrMethodDef: 1 };
+    const COLUMNS = {
+      0: "gen:2 name:s mvid:g encId:g encBase:g", 1: "scope:ResolutionScope name:s space:s", 2: "flags:4 name:s space:s base:TypeDefOrRef fields:#4 methods:#6", 3: "field:#4", 4: "flags:2 name:s sig:b", 5: "method:#6",
+      6: "rva:4 impl:2 flags:2 name:s sig:b params:#8", 7: "param:#8", 8: "flags:2 order:2 name:s", 9: "type:#2 face:TypeDefOrRef", 10: "parent:MemberRefParent name:s sig:b", 11: "type:2 parent:HasConstant value:b", 12: "parent:HasCustomAttribute type:CustomAttributeType value:b",
+      13: "parent:HasFieldMarshal type:b", 14: "action:2 parent:HasDeclSecurity set:b", 15: "pack:2 size:4 type:#2", 16: "offset:4 field:#4", 17: "sig:b", 18: "type:#2 events:#20", 19: "event:#20", 20: "flags:2 name:s type:TypeDefOrRef", 21: "type:#2 properties:#23", 22: "property:#23",
+      23: "flags:2 name:s sig:b", 24: "what:2 method:#6 owner:HasSemantics", 25: "type:#2 body:MethodDefOrRef declaration:MethodDefOrRef", 26: "name:s", 27: "sig:b", 28: "flags:2 member:MemberForwarded name:s scope:#26", 29: "rva:4 field:#4", 30: "token:4 func:4", 31: "token:4",
+      32: "hash:4 major:2 minor:2 build:2 revision:2 flags:4 key:b name:s culture:s", 33: "cpu:4", 34: "platform:4 major:4 minor:4", 35: "major:2 minor:2 build:2 revision:2 flags:4 key:b name:s culture:s hash:b", 36: "cpu:4 ref:#35", 37: "platform:4 major:4 minor:4 ref:#35", 38: "flags:4 name:s hash:b",
+      39: "flags:4 id:4 name:s space:s where:Implementation", 40: "offset:4 flags:4 name:s where:Implementation", 41: "inner:#2 outer:#2", 42: "order:2 flags:2 owner:TypeOrMethodDef name:s", 43: "method:MethodDefOrRef sig:b", 44: "owner:#42 type:TypeDefOrRef",
+    };
+
+    function read(bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), u16 = (p) => view.getUint16(p, true), u32 = (p) => view.getUint32(p, true);
+      if (u16(0) !== 0x5a4d) throw new Error("not a plugin file");
+      const pe = u32(0x3c), optional = pe + 24, sections = Array.from({ length: u16(pe + 6) }, (_, i) => { const s = optional + u16(pe + 20) + i * 40; return { at: u32(s + 12), size: Math.max(u32(s + 8), u32(s + 16)), file: u32(s + 20) }; });
+      const place = (rva) => { const s = sections.find((x) => rva >= x.at && rva < x.at + x.size); if (!s) throw new Error("bad address in the plugin file"); return rva - s.at + s.file; };
+      const directory = u32(optional + (u16(optional) === 0x20b ? 112 : 96) + 14 * 8);
+      if (!directory) throw new Error("this .dll holds no C# code");
+      const cli = place(directory), root = place(u32(cli + 8)), resources = u32(cli + 24) ? place(u32(cli + 24)) : 0;
+      const streams = {};
+      let p = root + 16 + u32(root + 12);
+      const count = u16(p + 2);
+      p += 4;
+      for (let i = 0; i < count; i++) {
+        const from = root + u32(p), size = u32(p + 4);
+        let end = p + 8; while (bytes[end]) end++;
+        streams[utf8.decode(bytes.subarray(p + 8, end))] = { from, size };
+        p = (end + 4) & ~3; if ((p - root) % 4) p += 4 - (p - root) % 4;
+      }
+      const S = streams["#Strings"].from, B = (streams["#Blob"] || { from: 0 }).from, US = (streams["#US"] || { from: 0 }).from;
+      const strings = new Map();
+      const string = (i) => { if (!strings.has(i)) { let e = S + i; while (bytes[e]) e++; strings.set(i, utf8.decode(bytes.subarray(S + i, e))); } return strings.get(i); };
+      const sized = (at) => { const b = bytes[at]; return b < 128 ? [at + 1, b] : b < 192 ? [at + 2, ((b & 63) << 8) | bytes[at + 1]] : [at + 4, ((b & 31) << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]]; };
+      const blob = (i) => { const [from, size] = sized(B + i); return bytes.subarray(from, from + size); };
+      const userString = (i) => { const [from, size] = sized(US + i); return utf16.decode(bytes.subarray(from, from + Math.max(0, size - 1))); };
+
+      // The tables. Columns are 2 or 4 bytes wide, depending on how much they have to reach.
+      const T = (streams["#~"] || streams["#-"]).from, wide = bytes[T + 6], rows = new Array(64).fill(0);
+      const valid = [u32(T + 8), u32(T + 12)];
+      let at = T + 24;
+      for (let t = 0; t < 64; t++) if ((valid[t >> 5] >>> (t & 31)) & 1) { rows[t] = u32(at); at += 4; }
+      const tables = {};
+      for (let t = 0; t < 45; t++) if (COLUMNS[t]) {
+        let offset = 0;
+        const columns = COLUMNS[t].split(" ").map((c) => {
+          const [name, kind] = c.split(":");
+          const size = kind === "2" ? 2 : kind === "4" ? 4 : kind === "s" ? (wide & 1 ? 4 : 2) : kind === "g" ? (wide & 2 ? 4 : 2) : kind === "b" ? (wide & 4 ? 4 : 2)
+            : kind[0] === "#" ? (rows[+kind.slice(1)] > 0xffff ? 4 : 2) : (Math.max(...MIX[kind].map((x) => (x < 0 ? 0 : rows[x]))) >= 2 ** (16 - MIX_BITS[kind]) ? 4 : 2);
+          const column = { name, kind, size, offset };
+          offset += size;
+          return column;
+        });
+        const from = at, width = offset, get = {};
+        for (const c of columns) {
+          const raw = c.size === 2 ? (row) => u16(from + (row - 1) * width + c.offset) : (row) => u32(from + (row - 1) * width + c.offset);
+          const bits = MIX_BITS[c.kind];
+          // A mixed number becomes a token: the table in the top byte, the row below.
+          get[c.name] = c.kind === "s" ? (row) => string(raw(row)) : bits ? (row) => { const v = raw(row), to = MIX[c.kind][v & ((1 << bits) - 1)]; return v >>> bits ? ((to << 24) | (v >>> bits)) >>> 0 : 0; } : raw;
+        }
+        tables[t] = { rows: rows[t], ...get };
+        at += width * rows[t];
+      }
+      const t = (name) => tables[TABLE[name]];
+      // The rows of another table that belong to this row, like the fields of a class.
+      const range = (table, column, row, other) => { const from = tables[table][column](row), to = row < tables[table].rows ? tables[table][column](row + 1) : tables[other].rows + 1; return [from, to]; };
+      return { bytes, view, tables, t, blob, string, userString, place, range, resources, sized, name: t("Assembly").rows ? t("Assembly").name(1) : "" };
+    }
+
+    // --- what a signature says: the types of a field, a function or its variables
+    const BASIC = { 1: "void", 2: "bool", 3: "char", 4: "i1", 5: "u1", 6: "i2", 7: "u2", 8: "i4", 9: "u4", 10: "i8", 11: "u8", 12: "r4", 13: "r8", 14: "string", 22: "typedref", 24: "i", 25: "u", 28: "object" };
+    function reader(blob) {
+      let p = 0;
+      const number = () => { const b = blob[p]; if (b < 128) { p++; return b; } if (b < 192) { p += 2; return ((b & 63) << 8) | blob[p - 1]; } p += 4; return ((b & 31) << 24) | (blob[p - 3] << 16) | (blob[p - 2] << 8) | blob[p - 1]; };
+      const token = () => { const v = number(); return ([2, 1, 27][v & 3] << 24) | (v >>> 2); };
+      function type() {
+        const e = number();
+        if (BASIC[e]) return { kind: BASIC[e] };
+        switch (e) {
+          case 0x0f: return { kind: "ptr", of: type() };
+          case 0x10: return { kind: "ref", of: type() };
+          case 0x11: return { kind: "struct", token: token() };
+          case 0x12: return { kind: "class", token: token() };
+          case 0x13: return { kind: "var", n: number() };
+          case 0x1e: return { kind: "mvar", n: number() };
+          case 0x14: { const of = type(), rank = number(), sizes = Array.from({ length: number() }, number), lows = Array.from({ length: number() }, number); return { kind: "array", of, rank, sizes, lows }; }
+          case 0x15: { const value = number() === 0x11, t = token(), args = Array.from({ length: number() }, type); return { kind: "generic", value, token: t, args }; }
+          case 0x1b: return { kind: "fn", sig: method() };
+          case 0x1d: return { kind: "list", of: type() };
+          case 0x1f: case 0x20: token(); return type(); // notes for the compiler
+          case 0x41: return type(); // the end of the fixed values
+          case 0x45: return { ...type(), pinned: true };
+          default: throw new Error("unknown type code " + e);
+        }
+      }
+      function method() {
+        const how = number(), generic = how & 16 ? number() : 0, count = number();
+        return { self: !!(how & 32), how, generic, returns: type(), params: Array.from({ length: count }, type) };
+      }
+      return {
+        type, method, number,
+        field: () => { number(); return type(); },
+        locals: () => { number(); return Array.from({ length: number() }, type); },
+        args: () => { number(); return Array.from({ length: number() }, type); },
+      };
+    }
+    return { read, reader, TABLE };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // What the game knows about its own classes
+  //
+  // The game comes with a name table (global-metadata.dat) and, inside its code,
+  // two registration records that say where every function starts and how big
+  // every class is. With both, a plugin's "call Vessel.GetHeightFromTerrain" can
+  // be turned into a jump to the right place.
+  //
+  // Types of the game and of plugins are described the same way:
+  //   { k: "i4" }                     a basic type (see SIMPLE)
+  //   { k: "named", def, args }       a class, struct, enum or interface
+  //   { k: "list"|"array"|"ptr"|"ref", of }
+  //   { k: "var"|"mvar", n }          a placeholder of a generic class or function
+  // Equal types are the same object, so they can be compared with ===.
+  // ---------------------------------------------------------------------------
+  const SIMPLE = { 1: "void", 2: "bool", 3: "char", 4: "i1", 5: "u1", 6: "i2", 7: "u2", 8: "i4", 9: "u4", 10: "i8", 11: "u8", 12: "r4", 13: "r8", 14: "string", 22: "typedref", 24: "i", 25: "u", 28: "object" };
+  const SIMPLE_SIZE = { bool: 1, char: 2, i1: 1, u1: 1, i2: 2, u2: 2, i4: 4, u4: 4, i8: 8, u8: 8, r4: 4, r8: 8, i: 4, u: 4 };
+  const SIMPLE_CLASS = { void: "Void", bool: "Boolean", char: "Char", i1: "SByte", u1: "Byte", i2: "Int16", u2: "UInt16", i4: "Int32", u4: "UInt32", i8: "Int64", u8: "UInt64", r4: "Single", r8: "Double", string: "String", typedref: "TypedReference", i: "IntPtr", u: "UIntPtr", object: "Object" };
+  const CLASS_SIMPLE = Object.fromEntries(Object.entries(SIMPLE_CLASS).map(([k, v]) => ["System." + v, k]));
+  const SECTION = { literals: 0, literalData: 1, strings: 2, events: 3, properties: 4, methods: 5, paramDefaults: 6, fieldDefaults: 7, defaultData: 8, marshaledSizes: 9, params: 10, fields: 11, genericParams: 12, genericLimits: 13, genericOwners: 14, nested: 15, interfaces: 16, vtables: 17, interfaceOffsets: 18, types: 19, images: 20, assemblies: 21, fieldRefs: 22, references: 23, attributeData: 24, attributeRanges: 25, unresolvedParams: 26, unresolvedRanges: 27, winNames: 28, winStrings: 29, exported: 30 };
+  const SECTION_ROW = { literals: 8, events: 24, properties: 20, methods: 36, paramDefaults: 12, fieldDefaults: 12, params: 12, fields: 12, genericParams: 16, genericLimits: 4, genericOwners: 16, nested: 4, interfaces: 4, vtables: 4, interfaceOffsets: 8, types: 88, images: 40, assemblies: 64, fieldRefs: 8, references: 4, attributeRanges: 8 };
+
+  function World(metadata, memory) {
+    const utf8 = new TextDecoder();
+    const md = new DataView(metadata.buffer, metadata.byteOffset, metadata.byteLength), i32 = (p) => md.getInt32(p, true), u16 = (p) => md.getUint16(p, true), u32 = (p) => md.getUint32(p, true);
+    if (u32(0) !== 0xfab11baf || i32(4) !== 31) throw new Error("this version of the game keeps its name table in another format");
+    const mem = new DataView(memory.buffer, memory.byteOffset, memory.byteLength), m32 = (p) => mem.getUint32(p, true), mi32 = (p) => mem.getInt32(p, true);
+    const section = Object.fromEntries(Object.entries(SECTION).map(([name, n]) => [name, { at: i32(8 + n * 8), size: i32(12 + n * 8), rows: SECTION_ROW[name] ? i32(12 + n * 8) / SECTION_ROW[name] : 0 }]));
+    const row = (name, i) => section[name].at + i * SECTION_ROW[name];
+    const names = new Map();
+    const string = (i) => { let s = names.get(i); if (s === undefined) { let e = section.strings.at + i; const from = e; while (metadata[e]) e++; names.set(i, s = utf8.decode(metadata.subarray(from, e))); } return s; };
+
+    // --- the registration records: found by their shape
+    const words = new Uint32Array(memory.buffer, memory.byteOffset, memory.byteLength >> 2), typeCount = section.types.rows;
+    const metaReg = (() => {
+      for (let i = words.indexOf(typeCount); i > 0; i = words.indexOf(typeCount, i + 1)) if (words[i + 2] === typeCount && i >= 10) return { at: (i - 10) * 4, classes: words[i - 9], classCount: words[i - 10], instCount: words[i - 8], insts: words[i - 7], tableCount: words[i - 6], table: words[i - 5], typeCount: words[i - 4], types: words[i - 3], specCount: words[i - 2], specs: words[i - 1], fieldOffsets: words[i + 1], sizes: words[i + 3] };
+      throw new Error("the game's class sizes were not found");
+    })();
+    const text = (p) => { let e = p; while (memory[e]) e++; return utf8.decode(memory.subarray(p, e)); };
+    const imageCount = section.images.rows;
+    const codeReg = (() => {
+      for (let i = words.indexOf(imageCount, 15); i > 0; i = words.indexOf(imageCount, i + 1)) {
+        const list = words[i + 1];
+        if (list % 4 || list < 1024 || list + imageCount * 4 > memory.length) continue;
+        const first = m32(list), name = first > 1024 && first < memory.length - 64 ? m32(first) : 0;
+        if (name > 1024 && name < memory.length && /^[\w.\-]+\.dll$/.test(text(name).slice(0, 80))) { const at = (i - 15) * 4; return { at, generic: m32(at + 12), genericCount: m32(at + 8), invokers: m32(at + 24), invokerCount: m32(at + 20), modules: list, moduleCount: imageCount }; }
+      }
+      throw new Error("the game's function tables were not found");
+    })();
+    const modules = new Map();
+    for (let i = 0; i < codeReg.moduleCount; i++) { const at = m32(codeReg.modules + i * 4); modules.set(text(m32(at)), { at, count: m32(at + 4), code: m32(at + 8), invokers: m32(at + 20) }); }
+
+    // --- types, one object per different type
+    const known = new Map();
+    let ids = 0;
+    const intern = (key, make) => { let t = known.get(key); if (!t) { t = make(); t.id = ++ids; t.key = key; known.set(key, t); } return t; };
+    const simple = (k) => intern(k, () => ({ k }));
+    const of = (k, inner, rank = 1) => intern(k + (k === "array" ? rank : "") + "(" + inner.id + ")", () => ({ k, of: inner, rank }));
+    const holder = (k, n) => intern(k + n, () => ({ k, n }));
+    const named = (def, args = []) => {
+      if (!args.length && def.simple) return simple(def.simple);
+      return intern("n" + def.id + (args.length ? "<" + args.map((a) => a.id).join(",") + ">" : ""), () => ({ k: "named", def, args }));
+    };
+    const fn = (sig) => intern("fn" + sig.returns.id + "(" + sig.params.map((p) => p.id).join(",") + ")", () => ({ k: "fn", sig }));
+    const open = (t) => (t.open !== undefined ? t.open : (t.open = t.k === "var" || t.k === "mvar" || (t.of ? open(t.of) : !!t.args && t.args.some(open))));
+    // Put real types in place of the placeholders.
+    function fill(t, args, margs) {
+      if (!open(t)) return t;
+      if (t.k === "var") return args && args[t.n] ? args[t.n] : t;
+      if (t.k === "mvar") return margs && margs[t.n] ? margs[t.n] : t;
+      if (t.of) return of(t.k, fill(t.of, args, margs), t.rank);
+      return named(t.def, t.args.map((a) => fill(a, args, margs)));
+    }
+
+    // --- the game's own classes
+    const defs = new Array(typeCount), byName = new Map(), images = [];
+    for (let i = 0; i < imageCount; i++) { const p = row("images", i); images.push({ i, name: string(i32(p)), assembly: i32(p + 4), from: i32(p + 8), count: i32(p + 12), module: modules.get(string(i32(p))) }); }
+    const imageOf = (i) => images.find((m) => i >= m.from && i < m.from + m.count);
+    class GameDef {
+      constructor(i) {
+        const p = row("types", i);
+        this.id = i; this.i = i; this.p = p; this.game = true; this.name = string(i32(p)); this.space = string(i32(p + 4)); this.flags = u32(p + 28);
+        const bits = u32(p + 80); this.isStruct = !!(bits & 1); this.isEnum = !!(bits & 2); this.hasCctor = !!(bits & 8); this.token = u32(p + 84);
+        this.isInterface = !!(this.flags & 0x20); this.outer = null;
+      }
+      get fullName() { return this.outer ? this.outer.fullName + "/" + this.name : (this.space ? this.space + "." : "") + this.name; }
+      get image() { const v = imageOf(this.i); Object.defineProperty(this, "image", { value: v }); return v; }
+      get byval() { return i32(this.p + 8); }
+      get parent() { const at = i32(this.p + 16), v = at < 0 ? null : typeAt(at); Object.defineProperty(this, "parent", { value: v }); return v; }
+      get under() { return this.isEnum ? typeAt(i32(this.p + 20)) : null; } // what an enum is made of
+      get genericCount() { const g = i32(this.p + 24); return g < 0 ? 0 : i32(row("genericOwners", g) + 4); }
+      get interfaces() { const from = i32(this.p + 52), v = Array.from({ length: u16(this.p + 76) }, (_, k) => typeAt(i32(row("interfaces", from + k)))); Object.defineProperty(this, "interfaces", { value: v }); return v; }
+      get vtableCount() { return u16(this.p + 74); }
+      get vtable() { const from = i32(this.p + 56), v = Array.from({ length: u16(this.p + 74) }, (_, k) => u32(row("vtables", from + k))); Object.defineProperty(this, "vtable", { value: v }); return v; }
+      get interfaceOffsets() { const from = i32(this.p + 60), v = Array.from({ length: u16(this.p + 78) }, (_, k) => { const q = row("interfaceOffsets", from + k); return [typeAt(i32(q)), i32(q + 4)]; }); Object.defineProperty(this, "interfaceOffsets", { value: v }); return v; }
+      get fields() {
+        const from = i32(this.p + 32), offsets = m32(metaReg.fieldOffsets + this.i * 4), v = [];
+        for (let k = 0; k < u16(this.p + 68); k++) { const q = row("fields", from + k), type = i32(q + 4); v.push({ owner: this, i: from + k, k, name: string(i32(q)), type: typeAt(type), flags: attrsAt(type), offset: offsets ? mi32(offsets + k * 4) : -1, static: !!(attrsAt(type) & 0x10) }); }
+        Object.defineProperty(this, "fields", { value: v }); return v;
+      }
+      get methods() { const from = i32(this.p + 36), v = Array.from({ length: u16(this.p + 64) }, (_, k) => new GameMethod(this, from + k)); Object.defineProperty(this, "methods", { value: v }); return v; }
+      get size() { const s = m32(metaReg.sizes + this.i * 4); return s ? { instance: m32(s), native: mi32(s + 4), statics: m32(s + 8) } : null; }
+    }
+    class GameMethod {
+      constructor(owner, i) {
+        const p = row("methods", i);
+        this.owner = owner; this.i = i; this.p = p; this.game = true; this.name = string(i32(p)); this.token = u32(p + 24); this.flags = u16(p + 28); this.iflags = u16(p + 30); this.slot = u16(p + 32); this.count = u16(p + 34);
+        this.static = !!(this.flags & 0x10); this.virtual = !!(this.flags & 0x40); this.abstract = !!(this.flags & 0x400);
+      }
+      get returns() { const v = typeAt(i32(this.p + 8)); Object.defineProperty(this, "returns", { value: v }); return v; }
+      get params() { const from = i32(this.p + 16), v = Array.from({ length: this.count }, (_, k) => typeAt(i32(row("params", from + k) + 8))); Object.defineProperty(this, "params", { value: v }); return v; }
+      get genericCount() { const g = i32(this.p + 20); return g < 0 ? 0 : i32(row("genericOwners", g) + 4); }
+      // where the function sits in the game's table of functions; 0: it was removed, or it only exists for certain types
+      get code() { const m = this.owner.image.module; return m && m.code ? m32(m.code + ((this.token & 0xffffff) - 1) * 4) : 0; }
+    }
+    const typeCache = new Array(metaReg.typeCount);
+    const attrsAt = (i) => mem.getUint16(m32(metaReg.types + i * 4) + 4, true);
+    function typeAt(i) { return typeCache[i] || (typeCache[i] = typeFrom(m32(metaReg.types + i * 4))); }
+    function typeFrom(p) {
+      const data = m32(p), code = memory[p + 6], byref = memory[p + 7] & 0x20;
+      let t;
+      if (SIMPLE[code]) t = simple(SIMPLE[code]);
+      else if (code === 0x11 || code === 0x12) t = named(def(data));
+      else if (code === 0x13 || code === 0x1e) t = holder(code === 0x13 ? "var" : "mvar", u16(row("genericParams", data) + 12));
+      else if (code === 0x1d) t = of("list", typeFrom(data));
+      else if (code === 0x0f) t = of("ptr", typeFrom(data));
+      else if (code === 0x14) t = of("array", typeFrom(m32(data)), memory[data + 4]);
+      else if (code === 0x15) { const g = typeFrom(m32(data)), inst = m32(data + 4); t = named(g.def || byName.get("System." + SIMPLE_CLASS[g.k]), instFrom(inst)); }
+      else throw new Error("unknown type in the game: " + code);
+      return byref ? of("ref", t) : t;
+    }
+    const instFrom = (p) => Array.from({ length: m32(p) }, (_, k) => typeFrom(m32(m32(p + 4) + k * 4)));
+    const def = (i) => defs[i];
+    for (let i = 0; i < typeCount; i++) defs[i] = new GameDef(i);
+    for (const d of defs) { const from = i32(d.p + 48), n = u16(d.p + 72); for (let k = 0; k < n; k++) { const inner = defs[i32(row("nested", from + k))]; if (inner) inner.outer = d; } }
+    for (const d of defs) { const n = d.fullName; if (!byName.has(n)) byName.set(n, d); if (CLASS_SIMPLE[n] && d.image.name === "mscorlib.dll") d.simple = CLASS_SIMPLE[n]; }
+    const simpleDef = (k) => byName.get("System." + SIMPLE_CLASS[k]);
+    const defOf = (t) => (t.k === "named" ? t.def : SIMPLE_CLASS[t.k] ? simpleDef(t.k) : t.k === "list" || t.k === "array" ? byName.get("System.Array") : null);
+
+    // --- sizes, and how a value travels between functions
+    const isStruct = (t) => t.k === "named" && t.def.isStruct && !t.def.isEnum;
+    const isValue = (t) => (t.k === "named" ? t.def.isStruct : !!SIMPLE_SIZE[t.k] || t.k === "typedref");
+    const isObject = (t) => !isValue(t) && t.k !== "ref" && t.k !== "ptr" && t.k !== "void" && t.k !== "fn";
+    const plain = (t) => (t.k === "named" && t.def.isEnum ? t.def.under : t); // an enum is just a number
+    const fieldsOf = (t) => t.def.fields.filter((f) => !f.static && !(f.flags & 0x40)).map((f) => ({ ...f, type: fill(f.type, t.args) }));
+    // The same rules the game uses when it meets a struct it has not seen.
+    function layout(t) {
+      if (t.layout) return t.layout;
+      t = plain(t);
+      if (SIMPLE_SIZE[t.k]) return (t.layout = { size: SIMPLE_SIZE[t.k], align: SIMPLE_SIZE[t.k] });
+      if (t.k === "typedref") return (t.layout = { size: 12, align: 4 });
+      if (!isStruct(t)) return (t.layout = { size: 4, align: 4 });
+      let at = 0, align = 1; const offsets = new Map(), d = t.def, pack = d.pack || 0;
+      for (const f of fieldsOf(t)) {
+        const l = layout(f.type), a = pack ? Math.min(pack, l.align) : l.align;
+        if (d.explicit) { at = Math.max(at, f.at + l.size); offsets.set(f.name, f.at); align = Math.max(align, a); continue; }
+        at = Math.ceil(at / a) * a; offsets.set(f.name, at); at += l.size; align = Math.max(align, a);
+      }
+      const size = Math.max(Math.ceil(Math.max(at, d.minSize || 0) / align) * align, 1);
+      if (d.game && !t.args.length && d.size) return (t.layout = { size: d.size.instance - 8, align, offsets: new Map(d.fields.filter((f) => !f.static).map((f) => [f.name, f.offset - 8])) });
+      return (t.layout = { size, align, offsets });
+    }
+    // A struct with a single number in it travels as that number.
+    function single(t) {
+      if (t.single !== undefined) return t.single;
+      const f = t.def.explicit || t.def.flags & 0x10 ? [] : fieldsOf(t);
+      if (f.length !== 1) return (t.single = null);
+      const inner = plain(f[0].type);
+      return (t.single = isStruct(inner) ? single(inner) : inner.k === "typedref" ? null : inner);
+    }
+    // i = 32 bits, j = 64 bits, f = float, d = double, S = the address of a struct
+    function travel(t) {
+      t = plain(t);
+      if (t.k === "i8" || t.k === "u8") return "j";
+      if (t.k === "r4") return "f";
+      if (t.k === "r8") return "d";
+      if (t.k === "void") return "v";
+      if (t.k === "typedref") return "S";
+      if (isStruct(t)) { const one = single(t); return one ? travel(one) : "S"; }
+      return "i";
+    }
+    const signature = (self, params, returns) => {
+      const r = travel(returns);
+      return (r === "S" ? "v" : r) + ((r === "S" ? "S" : "") + (self ? "i" : "") + params.map(travel).join("")).replace(/S/g, "i") + "i"; // the last one is the function's own record
+    };
+    // Generic functions of the game exist once for all types. Values whose type is
+    // not known beforehand then travel as an address, and come back through one.
+    const alwaysObject = (owner, method, t) => {
+      const g = t.k === "var" ? i32(owner.p + 24) : i32(method.p + 20); if (g < 0) return false;
+      const p = row("genericParams", i32(row("genericOwners", g) + 12) + t.n);
+      if (u16(p + 14) & 4) return true;
+      for (let k = 0; k < mi16(p + 10); k++) { const c = typeAt(i32(row("genericLimits", mi16(p + 8) + k))), d = defOf(c); if (d && !d.isInterface && !d.isStruct && !/^System\.(ValueType|Enum|Object)$/.test(d.fullName)) return true; }
+      return false;
+    };
+    const mi16 = (p) => md.getInt16(p, true);
+    const unknownSize = (owner, method, t) => (t.k === "var" || t.k === "mvar" ? !alwaysObject(owner, method, t) : isStruct(t) && open(t) && fieldsOf(t).some((f) => unknownSize(owner, method, f.type)));
+    function shared(m) { // how such a function wants its values: A = the address of a value of unknown size
+      if (m.shared) return m.shared;
+      const how = (t) => (unknownSize(m.owner, m, t) ? "A" : travel(t)), params = m.params.map(how), back = how(m.returns);
+      return (m.shared = { params, back, sig: (back === "A" || back === "S" ? "v" : back) + (m.static ? "" : "i") + (back === "S" ? "i" : "") + params.map((k) => (k === "A" || k === "S" ? "i" : k)).join("") + (back === "A" ? "i" : "") + "i" });
+    }
+    // Which version of a generic function will the game pick, and where is it? null: it has none.
+    let generics = null;
+    const asObject = (t) => (isObject(t) ? simple("object") : t);
+    function version(m, cargs, margs) {
+      if (!generics) { generics = new Map(); for (let i = 0; i < metaReg.tableCount; i++) { const p = metaReg.table + i * 16, spec = metaReg.specs + m32(p) * 12, key = mi32(spec), all = specAt(m32(p)), full = [...all.cargs, ...all.margs].some((t) => t.k === "named" && /FullySharedGeneric/.test(t.def.name)); generics.set(full ? key : key + ":" + [...all.cargs, 0, ...all.margs].map((t) => t && t.id).join(), m32(codeReg.generic + m32(p + 4) * 4)); } }
+      const exact = generics.get(m.i + ":" + [...cargs, 0, ...margs].map((t) => t && asObject(t).id).join()), any = generics.get(m.i);
+      return exact ? { how: "plain", code: exact } : any ? { how: "shared", code: any } : null;
+    }
+
+    const starts = defs.map((d) => i32(d.p + 36));
+    const methodAt = (i) => { // the class whose list of functions holds number i; empty classes say -1 or share a start
+      if (!methodOwner) { methodOwner = new Int32Array(section.methods.rows); for (const d of defs) { const n = u16(d.p + 64); for (let k = 0; k < n; k++) methodOwner[starts[d.i] + k] = d.i; } }
+      const d = defs[methodOwner[i]]; return d.methods[i - starts[d.i]];
+    };
+    let methodOwner = null;
+    const instAt = (i) => (i < 0 ? [] : instFrom(m32(metaReg.insts + i * 4)));
+    const specAt = (i) => { const s = metaReg.specs + i * 12; return { m: methodAt(mi32(s)), cargs: instAt(mi32(s + 4)), margs: instAt(mi32(s + 8)) }; };
+    return { methodAt, instAt, specAt, shared, version, unknownSize, md, mem, memory, metadata, section, row, string, metaReg, codeReg, modules, images, defs, byName, simple, of, holder, named, fn, fill, open, typeAt, typeFrom, instFrom, defOf, simpleDef, isStruct, isValue, isObject, plain, fieldsOf, layout, single, travel, signature, text };
+  }
+
+  // ---------------------------------------------------------------------------
+  // The classes of the plugins
+  //
+  // They get the same shape as the game's own classes (see world.js), so the rest
+  // of the code does not care who wrote a class. Everything a plugin refers to is
+  // looked up here: first in the other plugins, then in the game.
+  // ---------------------------------------------------------------------------
+  function PluginClasses(world, files) {
+    const { simple, of, holder, named, fn, fill, byName } = world, problems = [];
+    const firstType = world.defs.length, firstMethod = world.section.methods.rows, firstField = world.section.fields.rows;
+    let nextType = firstType, nextMethod = firstMethod, nextField = firstField;
+    const plugins = files.map(({ file, dll, extra }) => ({ file, dll, extra, name: dll.name, defs: [], methods: [], fields: [], byName: new Map(), refs: new Map(), members: new Map(), specs: new Map() }));
+    const byAssembly = new Map(plugins.map((p) => [p.name.toLowerCase(), p]));
+    const inGame = new Map(); // names that several parts of the game use
+    for (const d of world.defs) { const k = d.image.name.replace(/\.dll$/, "") + ":" + d.fullName; inGame.set(k, d); }
+
+    class PluginDef {
+      constructor(plugin, row) {
+        const t = plugin.dll.t("TypeDef");
+        this.plugin = plugin; this.row = row; this.id = this.i = nextType++; this.name = t.name(row); this.space = t.space(row); this.flags = t.flags(row); this.token = 0x2000000 | row;
+        this.isInterface = !!(this.flags & 0x20); this.explicit = (this.flags & 0x18) === 0x10; this.outer = null; this.genericCount = 0; this.genericRows = []; this.fields = []; this.methods = []; this.interfaces = []; this.pack = 0; this.minSize = 0; this.broken = ""; this.inner = []; this.properties = []; this.events = [];
+      }
+      get fullName() { return this.outer ? this.outer.fullName + "/" + this.name : (this.space ? this.space + "." : "") + this.name; }
+      get hasCctor() { const v = this.methods.some((m) => m.name === ".cctor"); Object.defineProperty(this, "hasCctor", { value: v }); return v; }
+    }
+    const OUR_HELPERS = /^(ToolbarControl|ClickThroughBlocker|KSP_Log|SpaceTuxUtility)$/; // see extras/Helpers.cs
+    const missing = new Map(), extras = new Map(); // extras: see extras/Extras.cs
+    // Something the port no longer has. Code that needs it fails only when it runs.
+    const gone = (name) => { if (!missing.has(name)) missing.set(name, { id: -1 - missing.size, missing: true, name, space: "", fullName: name, flags: 0, isStruct: false, isEnum: false, fields: [], methods: [], interfaces: [], parent: simple("object"), genericCount: 0, image: { name: "?" } }); return missing.get(name); };
+
+    // --- references
+    function defOfRef(plugin, row) {
+      if (plugin.refs.has(row)) return plugin.refs.get(row);
+      const { dll } = plugin, r = dll.t("TypeRef"), scope = r.scope(row), table = scope >>> 24, name = (r.space(row) ? r.space(row) + "." : "") + r.name(row);
+      let found;
+      if (table === 1) { const outer = defOfRef(plugin, scope & 0xffffff); found = outer.missing ? null : outer.plugin ? outer.plugin.byName.get(outer.fullName + "/" + r.name(row)) : byName.get(outer.fullName + "/" + r.name(row)); if (!found) found = extras.get(outer.fullName + "/" + r.name(row)) || gone(outer.fullName + "/" + r.name(row)); }
+      else {
+        const from = table === 35 ? dll.t("AssemblyRef").name(scope & 0xffffff) : plugin.name, other = table === 35 ? byAssembly.get(from.toLowerCase()) : plugin;
+        found = (other && other.byName.get(name)) || inGame.get(from + ":" + name) || (OUR_HELPERS.test(from) && extras.get(name)) || byName.get(name) || extras.get(name) || gone(name);
+      }
+      plugin.refs.set(row, found);
+      return found;
+    }
+    function typeOf(plugin, s) { // from a signature to one of our types
+      switch (s.kind) {
+        case "class": case "struct": return tokenType(plugin, s.token);
+        case "var": case "mvar": return holder(s.kind, s.n);
+        case "generic": { const t = tokenType(plugin, s.token), args = s.args.map((a) => typeOf(plugin, a)); return named(t.def || world.defOf(t), args); }
+        case "list": case "ptr": case "ref": return of(s.kind, typeOf(plugin, s.of));
+        case "array": return of("array", typeOf(plugin, s.of), s.rank);
+        case "fn": return fn(signatureOf(plugin, s.sig));
+        default: return simple(s.kind);
+      }
+    }
+    const signatureOf = (plugin, sig) => ({ self: sig.self, generic: sig.generic, returns: typeOf(plugin, sig.returns), params: sig.params.map((p) => typeOf(plugin, p)) });
+    function tokenType(plugin, token) {
+      const row = token & 0xffffff;
+      if (token >>> 24 === 2) return named(plugin.defs[row - 1]);
+      if (token >>> 24 === 1) return named(defOfRef(plugin, row));
+      if (!plugin.specs.has(row)) plugin.specs.set(row, typeOf(plugin, Dll.reader(plugin.dll.blob(plugin.dll.t("TypeSpec").sig(row))).type()));
+      return plugin.specs.get(row);
+    }
+
+    // --- read all plugins: first the names, then what they say
+    for (const p of plugins) {
+      const t = p.dll.t("TypeDef");
+      for (let r = 1; r <= t.rows; r++) p.defs.push(new PluginDef(p, r));
+      const n = p.dll.t("NestedClass");
+      for (let r = 1; r <= n.rows; r++) { const d = p.defs[n.inner(r) - 1]; d.outer = p.defs[n.outer(r) - 1]; d.outer.inner.push(d); }
+      for (const d of p.defs) { p.byName.set(d.fullName, d); if (p.extra) extras.set(d.fullName, d); }
+      const g = p.dll.t("GenericParam");
+      p.methodGenerics = new Map();
+      for (let r = 1; r <= g.rows; r++) { const o = g.owner(r), row = o & 0xffffff; if (o >>> 24 === 2) { p.defs[row - 1].genericRows.push(r); p.defs[row - 1].genericCount++; } else p.methodGenerics.set(row, [...(p.methodGenerics.get(row) || []), r]); }
+    }
+    for (const p of plugins) {
+      const { dll } = p, t = dll.t("TypeDef"), f = dll.t("Field"), m = dll.t("MethodDef"), l = dll.t("ClassLayout"), at = dll.t("FieldLayout"), x = dll.t("InterfaceImpl"), rvas = dll.t("FieldRVA");
+      for (let r = 1; r <= l.rows; r++) { const d = p.defs[l.type(r) - 1]; d.pack = l.pack(r); d.minSize = l.size(r); }
+      const places = new Map(); for (let r = 1; r <= at.rows; r++) places.set(at.field(r), at.offset(r));
+      p.data = new Map(); for (let r = 1; r <= rvas.rows; r++) p.data.set(rvas.field(r), rvas.rva(r));
+      for (const d of p.defs) {
+        const base = t.base(d.row);
+        d.parent = base ? tokenType(p, base) : d.isInterface || d.row === 1 ? null : simple("object");
+        if (d.row === 1) d.parent = null;
+        const parentName = d.parent && d.parent.def ? d.parent.def.fullName : "";
+        d.isEnum = parentName === "System.Enum"; d.isStruct = d.isEnum || parentName === "System.ValueType";
+        if (d.parent && d.parent.def && d.parent.def.missing) d.broken = "needs " + d.parent.def.name;
+        const [ff, fe] = dll.range(2, "fields", d.row, 4), [mf, me] = dll.range(2, "methods", d.row, 6);
+        for (let r = ff; r < fe; r++) { const flags = f.flags(r); let type; try { type = typeOf(p, Dll.reader(dll.blob(f.sig(r))).field()); } catch { type = simple("object"); } const field = { owner: d, plugin: p, row: r, i: nextField++, name: f.name(r), flags, static: !!(flags & 0x10), type, at: places.get(r) || 0, offset: -1 }; d.fields.push(field); p.fields[r] = field; }
+        if (d.isEnum) d.under = d.fields.find((q) => !q.static).type;
+        for (let r = mf; r < me; r++) {
+          const flags = m.flags(r), generics = p.methodGenerics.get(r) || [], sig = signatureOf(p, Dll.reader(dll.blob(m.sig(r))).method());
+          const method = { owner: d, plugin: p, row: r, i: nextMethod++, name: m.name(r), flags, iflags: m.impl(r), token: 0x6000000 | r, static: !!(flags & 0x10), virtual: !!(flags & 0x40), abstract: !!(flags & 0x400), final: !!(flags & 0x20), newslot: !!(flags & 0x100), slot: 65535, rva: m.rva(r), returns: sig.returns, params: sig.params, count: sig.params.length, genericCount: generics.length, genericRows: generics };
+          d.methods.push(method); p.methods[r] = method;
+        }
+      }
+      for (let r = 1; r <= x.rows; r++) { const d = p.defs[x.type(r) - 1], face = tokenType(p, x.face(r)); if (face.def && face.def.missing) { if (!/^System\.Runtime|IReadOnly|ISerializable/.test(face.def.name)) d.broken = d.broken || "needs " + face.def.name; } else d.interfaces.push(face); }
+      for (const [map, from, what, other] of [["PropertyMap", "properties", "Property", 23], ["EventMap", "events", "Event", 20]]) { const q = dll.t(map); for (let r = 1; r <= q.rows; r++) { const [a, b] = dll.range(map === "PropertyMap" ? 21 : 18, from, r, other), d = p.defs[q.type(r) - 1]; for (let k = a; k < b; k++) d[from].push({ row: k, name: dll.t(what).name(k), get: null, set: null }); } }
+      const s = dll.t("MethodSemantics"), owners = new Map(); for (const d of p.defs) { for (const q of d.properties) owners.set((23 << 24) | q.row, q); for (const q of d.events) owners.set((20 << 24) | q.row, q); }
+      for (let r = 1; r <= s.rows; r++) { const o = owners.get(s.owner(r)), w = s.what(r), method = p.methods[s.method(r)]; if (o) { if (w & 1 || w & 16) o.set = method; if (w & 2 || w & 8) o.get = method; } }
+    }
+    for (let again = true; again;) { again = false; for (const p of plugins) for (const d of p.defs) if (!d.broken) { const why = (d.parent && d.parent.def && d.parent.def.broken) || d.interfaces.map((i) => i.def && i.def.broken).find(Boolean); if (why) { d.broken = why; again = true; } } }
+    for (const p of plugins) for (const d of p.defs) if (d.broken) problems.push({ plugin: p.name, what: "class " + d.fullName + " is left out: " + d.broken });
+
+    // --- finding the function or field that a plugin means
+    const chain = function* (t) { for (let c = t; c;) { yield c; const d = c.def || world.defOf(c); c = d && d.parent ? fill(d.parent, c.args) : null; } };
+    const sameParams = (m, margs, c, params) => m.params.length === params.length && m.params.every((q, k) => fill(q, c.args) === params[k]);
+    function findMethod(owner, name, sig) {
+      const want = sig.params.map((q) => fill(q, owner.args)), back = fill(sig.returns, owner.args);
+      for (const strict of [true, false]) {
+        const queue = [...chain(owner)];
+        if ((owner.def || {}).isInterface) { for (const i of facesOf(owner)) queue.push(i); queue.push(simple("object")); }
+        for (const c of queue) {
+          const d = c.def || world.defOf(c); if (!d) continue;
+          for (const m of d.methods) if (m.name === name && m.genericCount === sig.generic && m.static === !sig.self && sameParams(m, null, c, want) && (!strict || fill(m.returns, c.args) === back)) return { owner: c, m };
+          if (name === ".ctor") break;
+        }
+        if (/^op_/.test(name)) break;
+      }
+      return null;
+    }
+    // The same function in our own library. What belongs to an object there takes the object first.
+    function findExtra(owner, name, sig, where = "Extra.") {
+      const d = owner.def || world.defOf(owner), home = d && extras.get(where + d.fullName.replace(/[.\/`]/g, "_")); if (!home) return null;
+      const make = name === ".ctor", first = Array.from({ length: d.genericCount }, (_, k) => holder("mvar", k)), rest = Array.from({ length: sig.generic || 0 }, (_, k) => holder("mvar", d.genericCount + k));
+      const me = d.genericCount ? named(d, first) : d.fullName === "System.String" ? simple("string") : named(d), want = [...(sig.self && !make ? [d.isStruct ? of("ref", me) : me] : []), ...sig.params.map((q) => fill(q, first, rest))];
+      const m = home.methods.find((q) => q.name === (make ? "New" : name) && q.genericCount === first.length + rest.length && q.params.length === want.length && q.params.every((x, k) => x === want[k]));
+      return m ? { owner: named(home), m, margs: owner.args || [], before: owner.args || [], extra: true, makes: make } : null;
+    }
+    function findField(owner, name) { for (const c of chain(owner)) { const d = c.def || world.defOf(c), f = d && d.fields.find((q) => q.name === name); if (f) return { owner: c, f }; } return null; }
+    // token -> { owner, m } or { owner, f }, both with the placeholders of the class they are written in
+    function member(p, token) {
+      if (p.members.has(token)) return p.members.get(token);
+      const row = token & 0xffffff, { dll } = p; let v;
+      const self = (d) => named(d, Array.from({ length: d.genericCount }, (_, k) => holder("var", k)));
+      switch (token >>> 24) {
+        case 4: v = { owner: self(p.fields[row].owner), f: p.fields[row] }; break;
+        case 6: v = { owner: self(p.methods[row].owner), m: p.methods[row], margs: [] }; break;
+        case 43: { const s = dll.t("MethodSpec"), r = Dll.reader(dll.blob(s.sig(row))), args = r.args().map((a) => typeOf(p, a)), base = member(p, s.method(row)); v = base.missing ? { ...base, margs: args } : { ...base, margs: [...(base.before || []), ...args] }; break; }
+        case 10: {
+          const r = dll.t("MemberRef"), parent = r.parent(row), blob = dll.blob(r.sig(row)), name = r.name(row), table = parent >>> 24;
+          if (table === 6) { v = { owner: self(p.methods[parent & 0xffffff].owner), m: p.methods[parent & 0xffffff], margs: [] }; break; }
+          const owner = tokenType(p, parent);
+          if ((blob[0] & 15) === 6) { const f = owner.def && owner.def.missing ? null : findField(owner, name); v = f || { missing: (owner.def || world.defOf(owner) || { fullName: owner.k }).fullName + "." + name, owner }; break; }
+          const sig = signatureOf(p, Dll.reader(blob).method());
+          if (owner.k === "array") { v = { owner, array: name, sig, margs: [] }; break; }
+          const better = p.extra ? null : findExtra(owner, name, sig, "Instead.");
+          const m = better || (owner.def && owner.def.missing) ? null : findMethod(owner, name, sig);
+          const other = better || (m || (owner.def && owner.def.missing) ? null : findExtra(owner, name, sig));
+          v = m ? { ...m, margs: [], wanted: sig.returns } : other || { missing: (owner.def || world.defOf(owner) || { fullName: owner.k }).fullName + "." + name + "(" + sig.params.map(show).join(", ") + ")", owner, sig };
+          break;
+        }
+        default: throw new Error("unknown token " + token.toString(16));
+      }
+      p.members.set(token, v);
+      return v;
+    }
+    const show = (t) => (t.k === "named" ? t.def.name.replace(/`\d+$/, "") + (t.args.length ? "<" + t.args.map(show).join(", ") + ">" : "") : t.of ? show(t.of) + { list: "[]", array: "[,]", ptr: "*", ref: "&" }[t.k] : t.k + (t.n !== undefined ? t.n : ""));
+
+    // --- interfaces and the table of virtual functions
+    function facesOf(t) { // all interfaces a class has, without those of its parents
+      const d = t.def || world.defOf(t), list = [];
+      const add = (i) => { if (!list.includes(i)) { list.push(i); for (const k of (i.def ? i.def.interfaces : [])) add(fill(k, i.args)); } };
+      if (d) for (const i of d.interfaces) add(fill(i, t.args));
+      return list;
+    }
+    const decode = (code) => { // an entry of the game's own tables
+      const kind = code >>> 29, i = (code & 0x1fffffff) >>> 1;
+      if (!kind) return null; // abstract: a place without a function
+      if (kind === 3) { const m = world.methodAt(i); return { owner: null, m, margs: [] }; }
+      const s = world.specAt(i);
+      return { owner: named(s.m.owner, s.cargs), m: s.m, margs: s.margs };
+    };
+    const tables = new Map();
+    // { entries: [{ owner, m }], faces: [[interface, place]] } for a class with its types filled in
+    function vtable(t) {
+      if (tables.has(t)) return tables.get(t);
+      const d = t.def || world.defOf(t); let v;
+      if (d.game) v = { entries: d.vtable.map((c) => { const e = decode(c); return e && { owner: e.owner ? fill(e.owner, t.args) : ownerFor(t, e.m), m: e.m }; }), faces: d.interfaceOffsets.map(([i, at]) => [fill(i, t.args), at]) };
+      else v = d.missing ? vtable(simple("object")) : build(t, d);
+      tables.set(t, v);
+      return v;
+    }
+    const ownerFor = (t, m) => { for (const c of chain(t)) if ((c.def || world.defOf(c)) === m.owner) return c; return named(m.owner, []); };
+    function build(t, d) {
+      if (d.isInterface) { d.methods.forEach((m, k) => { m.slot = k; }); return { entries: [], faces: [] }; }
+      const up = d.parent ? vtable(fill(d.parent, t.args)) : { entries: [], faces: [] };
+      const entries = up.entries.slice(), faces = up.faces.slice(), own = new Map();
+      const added = facesOf(t);
+      for (const i of added) if (!faces.some((x) => x[0] === i)) { const n = methodsOfFace(i); faces.push([i, entries.length]); for (let k = 0; k < n; k++) entries.push(null); }
+      const placeOf = (i) => { const x = faces.find((q) => q[0] === i); return x ? x[1] : -1; };
+      const isFace = (k) => faces.some(([i, at]) => k >= at && k < at + methodsOfFace(i));
+      const put = (slot, m) => { const before = entries[slot]; entries[slot] = { owner: t, m }; if (before && !before.m.owner.isInterface) for (let k = 0; k < entries.length; k++) if (entries[k] && entries[k].m === before.m && k !== slot) entries[k] = { owner: t, m }; };
+      for (const m of d.methods) {
+        if (!m.virtual) continue;
+        let slot = -1;
+        if (!m.newslot) for (const c of chain(d.parent ? fill(d.parent, t.args) : null)) {
+          const cd = c.def || world.defOf(c); if (!cd) continue;
+          if (!cd.game) vtable(c);
+          const o = cd.methods.find((q) => q.virtual && q.name === m.name && q.genericCount === m.genericCount && q.params.length === m.params.length && q.params.every((x, k) => fill(x, c.args) === fill(m.params[k], t.args)));
+          if (o) { slot = o.slot; break; }
+        }
+        if (slot >= 0 && slot < entries.length) put(slot, m); else { slot = entries.length; entries.push({ owner: t, m }); }
+        m.slot = slot;
+      }
+      const fixed = new Set(), impl = d.plugin.dll.t("MethodImpl");
+      for (const r of (d.plugin.impls || (d.plugin.impls = readImpls(impl))).get(d.row) || []) {
+        const body = member(d.plugin, impl.body(r)), decl = member(d.plugin, impl.declaration(r));
+        if (!body.m || !decl.m) continue;
+        const owner = fill(decl.owner, t.args), dd = decl.m.owner; if (!dd.game) vtable(owner);
+        if (dd.isInterface) { const at = placeOf(owner); if (at >= 0) { entries[at + decl.m.slot] = { owner: t, m: body.m }; fixed.add(at + decl.m.slot); } } else put(decl.m.slot, body.m);
+      }
+      // Which function answers for each function of an interface. An abstract parent leaves some of them open.
+      for (const [i, at] of faces) {
+        const inherited = !added.includes(i); if (!i.def.game) vtable(i);
+        for (const q of i.def.methods) {
+          if (!q.virtual || fixed.has(at + q.slot) || (inherited && entries[at + q.slot] && !entries[at + q.slot].m.abstract)) continue;
+          for (const c of chain(t)) {
+            const cd = c.def || world.defOf(c); if (!cd) continue;
+            const o = cd.methods.find((m) => m.virtual !== undefined && !m.static && (m.flags & 7) === 6 && m.name === q.name && m.genericCount === q.genericCount && m.params.length === q.params.length && m.params.every((x, k) => fill(x, c.args) === fill(q.params[k], i.args)) && fill(m.returns, c.args) === fill(q.returns, i.args));
+            if (o) { const final = o.virtual && o.slot < entries.length && entries[o.slot] && !isFace(o.slot) ? entries[o.slot] : { owner: c, m: o }; entries[at + q.slot] = final; break; }
+          }
+        }
+      }
+      return { entries, faces };
+    }
+    const methodsOfFace = (i) => i.def.methods.length;
+    const readImpls = (impl) => { const v = new Map(); for (let r = 1; r <= impl.rows; r++) { const d = impl.type(r); v.set(d, [...(v.get(d) || []), r]); } return v; };
+
+    // --- where the fields of a class are
+    function place(t) { // { size, actual, align, offsets }
+      if (t.place) return t.place;
+      const d = t.def || world.defOf(t);
+      if (!d) return (t.place = { size: 8, actual: 8, align: 4, offsets: new Map() });
+      if (d.game && !t.args?.length && d.size) return (t.place = { size: d.size.instance, actual: d.size.instance, align: 4, offsets: new Map(d.fields.filter((f) => !f.static).map((f) => [f.name, f.offset])) });
+      if (d.isStruct) { const l = world.layout(t); return (t.place = { size: l.size + 8, actual: l.size + 8, align: l.align, offsets: new Map([...(l.offsets || [])].map(([k, v]) => [k, v + 8])) }); }
+      const up = d.parent ? place(fill(d.parent, t.args)) : { size: 8, actual: 8, align: 4 }, offsets = new Map();
+      let at = up.actual, align = up.align;
+      for (const f of d.fields) { if (f.static) continue; const l = world.layout(fill(f.type, t.args)); at = Math.ceil(at / l.align) * l.align; offsets.set(f.name, at); at += Math.max(l.size, 1); align = Math.max(align, l.align); }
+      return (t.place = { actual: at, size: Math.ceil(at / align) * align, align, offsets });
+    }
+    function statics(t) { // static fields live together in a block of their own
+      if (t.statics) return t.statics;
+      const d = t.def || world.defOf(t), offsets = new Map(); let at = 0;
+      if (d.game && !(t.args || []).length) return (t.statics = { size: d.size.statics, offsets: new Map(d.fields.filter((f) => f.static).map((f) => [f.name, f.offset])) });
+      for (const f of d.fields) { if (!f.static || f.flags & 0x40) continue; const l = world.layout(fill(f.type, t.args)); at = Math.ceil(at / l.align) * l.align; offsets.set(f.name, at); at += Math.max(l.size, 1); }
+      return (t.statics = { size: at, offsets });
+    }
+    // Reads every class and the head of every function, to find a broken file.
+    const check = () => { for (const p of plugins) for (const d of p.defs) if (!d.broken) { d.fields.length; for (const m of d.methods) { m.params.length; m.returns; } vtable(named(d, Array.from({ length: d.genericCount }, (_, n) => holder("var", n)))); } };
+    return { check, plugins, problems, tokenType, typeOf, signatureOf, member, vtable, facesOf, place, statics, chain, show, findMethod, findField, firstType, firstMethod, firstField, counts: () => ({ types: nextType, methods: nextMethod, fields: nextField }) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // From C# instructions to WebAssembly
+  //
+  // A plugin's instructions are written for a machine that keeps its values on a
+  // stack. Each function becomes one WebAssembly function that works on the
+  // game's own memory and calls the game's functions directly, just like the
+  // code of the game itself.
+  //
+  //   - Numbers and objects live in WebAssembly variables.
+  //   - Structs (and variables whose address is needed) live in the game's stack.
+  //   - Loops and branches are rebuilt from the jumps (after Norman Ramsey,
+  //     "Beyond Relooper", 2022). Code that jumps too wildly gets a switch in a loop.
+  //   - Something the port no longer has becomes an error at that place, so the
+  //     rest of the plugin keeps working.
+  // ---------------------------------------------------------------------------
+  const WT = { i: 0x7f, j: 0x7e, f: 0x7d, d: 0x7c };
+  const leb = (out, v) => { v >>>= 0; while (v > 127) { out.push((v & 127) | 128); v >>>= 7; } out.push(v); };
+  const sleb = (out, v) => { v |= 0; for (;;) { const b = v & 127; v >>= 7; if ((v === 0 && !(b & 64)) || (v === -1 && b & 64)) { out.push(b); return; } out.push(b | 128); } };
+  const sleb64 = (out, v) => { v = BigInt.asIntN(64, v); for (;;) { const b = Number(v & 127n); v >>= 7n; if ((v === 0n && !(b & 64)) || (v === -1n && b & 64)) { out.push(b); return; } out.push(b | 128); } };
+  const float32 = new DataView(new ArrayBuffer(8));
+  const OBJECT = { cls: 0, head: 8 }, ARRAY = { bounds: 8, length: 12, data: 16 };
+  const KLASS = { statics: 92, ready: 116, faces: 88, faceCount: 182, vtable: 192 };
+  const INFO = { code: 0, virtual: 4, invoker: 8, flags: 40, params: 46, bits: 47 };
+  const DELEGATE = { code: 8, invoke: 12, target: 16, method: 20, multicast: 28, self: 32, list: 60 };
+
+  // how long the value after an instruction is, and how to read it
+  const IL_SHAPE = (() => {
+    const s = new Array(512).fill("");
+    for (const o of [0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13]) s[o] = "u1";
+    s[0x1f] = "i1"; s[0x20] = "i4"; s[0x21] = "i8"; s[0x22] = "r4"; s[0x23] = "r8"; s[0x45] = "switch"; s[0xdd] = "br4"; s[0xde] = "br1";
+    for (let o = 0x2b; o <= 0x37; o++) s[o] = "br1";
+    for (let o = 0x38; o <= 0x44; o++) s[o] = "br4";
+    for (const o of [0x27, 0x28, 0x29, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x79, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x8c, 0x8d, 0x8f, 0xa3, 0xa4, 0xa5, 0xc2, 0xc6, 0xd0, 0x106, 0x107, 0x115, 0x116, 0x11c]) s[o] = "i4";
+    for (const o of [0x109, 0x10a, 0x10b, 0x10c, 0x10d, 0x10e]) s[o] = "u2";
+    s[0x112] = "u1"; s[0x119] = "u1";
+    return s;
+  })();
+
+  function Compiler(world, classes, link) {
+    const { simple, named, fill, layout, single, plain, isStruct, isValue, isObject, travel, signature } = world;
+    const types = [], typeIndex = new Map(), functions = [], queue = [], known = new Map(), notes = new Map(), helpers = {};
+    const T = (sig) => { let i = typeIndex.get(sig); if (i === undefined) { i = types.length; types.push(sig); typeIndex.set(sig, i); } return i; };
+    // what the WebAssembly module takes from the game (see GAME_HELPERS) and from this script
+    const IMPORTS = [["init", "vi"], ["initClass", "vi"], ["newObject", "ii"], ["newArray", "iii"], ["box", "iii"], ["isInst", "iii"], ["badCast", "vii"], ["nullError", "v"], ["rangeError", "v"], ["raise", "vii"], ["raiseAgain", "vi"], ["findFace", "iiii"], ["caught", "i"], ["safeText", "iiii"], ["safeNumber", "fiifii"], ["gridArray", "iii"]];
+    const IMPORT = Object.fromEntries(IMPORTS.map(([n], i) => [n, i]));
+    const note = (what, where) => { if (!notes.has(what)) notes.set(what, new Set()); notes.get(what).add(where); };
+    const addFunction = (sig, name, make) => { const f = { index: IMPORTS.length + functions.length, sig, name, make, bytes: null, place: 0 }; functions.push(f); return f; };
+    // a place in the game's table of functions, so the game can call it too
+    const tabled = (f) => f.place || (f.place = link.tablePlace(f));
+    const kind = (t) => { t = plain(t); return t.k === "i8" || t.k === "u8" ? "j" : t.k === "r4" ? "f" : t.k === "r8" ? "d" : t.k === "typedref" || isStruct(t) ? "S" : "i"; };
+
+    // --- small functions every plugin needs
+    function helper(name) {
+      if (helpers[name]) return helpers[name].index;
+      const b = [], op = (...x) => b.push(...x), i32 = (v) => { b.push(0x41); sleb(b, v); }, mem = (o, at) => { b.push(o, 0); leb(b, at); };
+      const make = {
+        // (object, interface, number) -> where the function is
+        face: ["iiii", "iii", () => { // locals 3: class, 4: list, 5: end
+          op(0x20, 0); mem(0x28, 0); op(0x22, 3); mem(0x28, KLASS.faces); op(0x22, 4); op(0x20, 3); mem(0x2f, KLASS.faceCount); i32(3); op(0x74, 0x6a, 0x21, 5);
+          op(0x02, 0x40, 0x03, 0x40, 0x20, 4, 0x20, 5, 0x46, 0x0d, 1); op(0x20, 4); mem(0x28, 0); op(0x20, 1, 0x46, 0x04, 0x40); op(0x20, 3); op(0x20, 4); mem(0x28, 4); op(0x20, 2, 0x6a); i32(3); op(0x74, 0x6a); i32(KLASS.vtable); op(0x6a, 0x0f, 0x0b);
+          op(0x20, 4); i32(8); op(0x6a, 0x21, 4, 0x0c, 0, 0x0b, 0x0b); op(0x20, 0, 0x20, 1, 0x20, 2, 0x10); leb(b, IMPORT.findFace);
+        }],
+        // (list): fills in everything one function needs, the first time it runs
+        prepare: ["vi", "ii", () => { // 1: place, 2: end
+          op(0x20, 0); i32(8); op(0x6a, 0x22, 1); op(0x20, 0); mem(0x28, 4); i32(2); op(0x74, 0x6a, 0x21, 2);
+          op(0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 2, 0x46, 0x0d, 1); op(0x20, 1); mem(0x28, 0); op(0x10); leb(b, IMPORT.init); op(0x20, 1); i32(4); op(0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b); op(0x20, 0); i32(1); mem(0x36, 0);
+        }],
+        // (class, constructor, text): makes an error and throws it
+        fail: ["viii", "i", () => {
+          op(0x20, 0, 0x10); leb(b, IMPORT.init); op(0x20, 2, 0x10); leb(b, IMPORT.init); op(0x20, 0); mem(0x28, 0); op(0x10); leb(b, IMPORT.newObject); op(0x22, 3); op(0x20, 2); mem(0x28, 0); i32(0); op(0x20, 1, 0x11); leb(b, T("viii")); op(0); op(0x20, 3); i32(0); op(0x10); leb(b, IMPORT.raise); op(0x00);
+        }],
+        cast: ["iii", "i", () => { // (object, class)
+          op(0x20, 0, 0x45, 0x04, 0x40); i32(0); op(0x0f, 0x0b); op(0x20, 0); mem(0x28, 0); op(0x20, 1, 0x46, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b); op(0x20, 0, 0x20, 1, 0x10); leb(b, IMPORT.isInst); op(0x22, 2, 0x45, 0x04, 0x40, 0x20, 0, 0x20, 1, 0x10); leb(b, IMPORT.badCast); op(0x00, 0x0b, 0x20, 2);
+        }],
+        is: ["iii", "", () => { op(0x20, 0, 0x45, 0x04, 0x40); i32(0); op(0x0f, 0x0b); op(0x20, 0); mem(0x28, 0); op(0x20, 1, 0x46, 0x04, 0x40, 0x20, 0, 0x0f, 0x0b); op(0x20, 0, 0x20, 1, 0x10); leb(b, IMPORT.isInst); }],
+      }[name];
+      const f = addFunction(make[0], "helper " + name, null);
+      helpers[name] = f;
+      make[2]();
+      const head = []; if (make[1]) { head.push(1); leb(head, make[1].length); head.push(0x7f); } else head.push(0);
+      f.bytes = [...head, ...b, 0x0b];
+      return f.index;
+    }
+
+    // --- the functions of the plugins
+    const keyOf = (m, owner, margs) => m.i + ":" + (owner.args || []).map((a) => a.id).join() + "/" + margs.map((a) => a.id).join();
+    function functionFor(m, owner, margs = []) {
+      const key = keyOf(m, owner, margs);
+      if (known.has(key)) return known.get(key);
+      if (depthOf([...(owner.args || []), ...margs]) > 14) throw new Error("types inside types without end");
+      const params = m.params.map((p) => fill(p, owner.args, margs)), returns = fill(m.returns, owner.args, margs);
+      const f = addFunction(signature(!m.static, params, returns), classes.show(owner) + "." + m.name, null);
+      Object.assign(f, { m, owner, margs, params, returns });
+      known.set(key, f);
+      queue.push(f);
+      if (owner.args && owner.args.length && !owner.seen) { owner.seen = true; for (const e of classes.vtable(owner).entries) if (e && !e.m.game && !e.m.abstract && !e.m.genericCount) functionFor(e.m, e.owner || owner); }
+      if ((owner.args && owner.args.length) || margs.length) link.genericFunction(f);
+      if (m.name !== ".cctor") firstRun(owner);
+      return f;
+    }
+    // The game runs a class's static constructor by itself, but only finds it if it is in the tables.
+    function firstRun(t) { const d = t.def; if (d && !d.game && !d.missing && d.hasCctor && t.args && t.args.length) functionFor(d.methods.find((q) => q.name === ".cctor"), t); }
+    const depthOf = (list) => list.reduce((d, t) => Math.max(d, 1 + depthOf(t.args || (t.of ? [t.of] : []))), 0);
+
+    function compileAll() {
+      for (const p of classes.plugins) for (const d of p.defs) {
+        if (d.broken || d.genericCount) continue;
+        const owner = named(d);
+        for (const m of d.methods) if (!m.abstract && !m.genericCount) functionFor(m, owner);
+        // Unity calls functions like "Awake" by their name, also those that come from a generic parent.
+        for (let t = d.parent; t && t.def && !t.def.game && !t.def.missing; t = t.def.parent && fill(t.def.parent, t.args)) if (t.args && t.args.length) for (const m of t.def.methods) if (!m.abstract && !m.genericCount) functionFor(m, t);
+      }
+      while (queue.length) {
+        const f = queue.shift();
+        try { f.bytes = Body(f); } catch (err) {
+          note("cannot translate: " + String(err.message || err).slice(0, 120), f.name);
+          if (link.debug) link.debug(f.name, err);
+          f.bytes = failing(f, "This function of the plugin could not be translated: " + f.name);
+        }
+      }
+    }
+    function failing(f, text, error = "System.NotSupportedException") {
+      const b = [0]; emitFail(b, error, text); b.push(0x00, 0x0b); return b;
+    }
+    function emitFail(b, error, text) {
+      // Not every kind of error can carry a text in the browser version: then the one it is based on fills it in.
+      const d = world.byName.get(error) || world.byName.get("System.Exception"); let ctor = null;
+      for (let x = d; x && !ctor; x = x.parent && (x.parent.def || world.defOf(x.parent))) ctor = x.methods.find((m) => m.name === ".ctor" && m.count === 1 && m.params[0].k === "string" && m.code);
+      const c = link.slot("class", named(d)), s = link.slot("text", text), h = helper("fail");
+      b.push(0x41); sleb(b, c); b.push(0x41); sleb(b, ctor.code); b.push(0x41); sleb(b, s); b.push(0x10); leb(b, h);
+    }
+
+    // =========================================================================
+    // one function
+    // =========================================================================
+    function Body(f) {
+      const { m, owner, margs, params, returns } = f, { dll } = m.plugin, out = [], wasmLocals = [];
+      const ft = (t) => fill(t, owner.args, margs);
+      const sret = travel(returns) === "S", paramBase = (sret ? 1 : 0) + (m.static ? 0 : 1), paramCount = paramBase + params.length + 1;
+      const op = (...x) => { for (const v of x) out.push(v); };
+      const i32 = (v) => { out.push(0x41); sleb(out, v); }, get = (l) => { out.push(0x20); leb(out, l); }, set = (l) => { out.push(0x21); leb(out, l); }, tee = (l) => { out.push(0x22); leb(out, l); };
+      const mem = (o, at) => { out.push(o, 0); leb(out, at); }, call = (i) => { out.push(0x10); leb(out, i); }, imp = (name) => call(IMPORT[name]);
+      const local = (k) => { wasmLocals.push(k); return paramCount + wasmLocals.length - 1; };
+      const maker = m.owner.parent && m.owner.parent.def && m.owner.parent.def.fullName === "System.MulticastDelegate";
+      if (m.iflags & 3 && !maker) return failing(f, "Not in the browser: " + f.name);
+      if (m.iflags & 3 || (m.owner.parent && m.owner.parent.def && m.owner.parent.def.fullName === "System.MulticastDelegate")) return delegateBody(f);
+      if (m.flags & 0x2000 || !m.rva) return failing(f, "The plugin wants to run a program from outside the game: " + m.name, "System.DllNotFoundException");
+
+      // --- read the function
+      const at = dll.place(m.rva), head = dll.bytes[at], v = dll.view;
+      let codeAt, codeSize, localTypes = [], clauses = [];
+      if ((head & 3) === 2) { codeAt = at + 1; codeSize = head >> 2; } else {
+        const flags = v.getUint16(at, true), sig = v.getUint32(at + 8, true); codeSize = v.getUint32(at + 4, true); codeAt = at + 12;
+        if (sig) localTypes = Dll.reader(dll.blob(dll.t("StandAloneSig").sig(sig & 0xffffff))).locals().map((t) => ft(classes.typeOf(m.plugin, t)));
+        if (flags & 8) for (let p = (codeAt + codeSize + 3) & ~3, more = true; more;) {
+          const k = dll.bytes[p], fat = k & 0x40, size = fat ? v.getUint32(p, true) >>> 8 : dll.bytes[p + 1]; more = !!(k & 0x80);
+          if (k & 1) for (let q = p + 4; q + (fat ? 24 : 12) <= p + size; q += fat ? 24 : 12) {
+            const r = fat ? Array.from({ length: 6 }, (_, n) => v.getUint32(q + n * 4, true)) : [v.getUint16(q, true), v.getUint16(q + 2, true), dll.bytes[q + 4], v.getUint16(q + 5, true), dll.bytes[q + 7], v.getUint32(q + 8, true)];
+            clauses.push({ kind: r[0] & 7, from: r[1], to: r[1] + r[2], hfrom: r[3], hto: r[3] + r[4], extra: r[5] });
+          }
+          p = (p + size + 3) & ~3;
+        }
+      }
+      const code = [], index = new Map();
+      for (let p = codeAt; p < codeAt + codeSize;) {
+        const ins = { at: p - codeAt, op: dll.bytes[p++], arg: 0, next: 0 };
+        if (ins.op === 0xfe) ins.op = 0x100 + dll.bytes[p++];
+        switch (IL_SHAPE[ins.op]) {
+          case "u1": ins.arg = dll.bytes[p++]; break; case "i1": ins.arg = v.getInt8(p++); break; case "u2": ins.arg = v.getUint16(p, true); p += 2; break;
+          case "i4": ins.arg = v.getInt32(p, true); p += 4; break; case "i8": ins.arg = v.getBigInt64(p, true); p += 8; break; case "r4": ins.arg = v.getFloat32(p, true); p += 4; break; case "r8": ins.arg = v.getFloat64(p, true); p += 8; break;
+          case "br1": ins.arg = p + 1 + v.getInt8(p) - codeAt; p++; break; case "br4": ins.arg = p + 4 + v.getInt32(p, true) - codeAt; p += 4; break;
+          case "switch": { const n = v.getUint32(p, true), base = p + 4 + n * 4 - codeAt; ins.arg = Array.from({ length: n }, (_, k) => base + v.getInt32(p + 4 + k * 4, true)); p += 4 + n * 4; break; }
+        }
+        ins.next = p - codeAt; index.set(ins.at, code.length); code.push(ins);
+      }
+
+      // --- where the variables live
+      const exposed = new Set();
+      for (const c of code) { if (c.op === 0x12 || c.op === 0x10d) exposed.add("l" + c.arg); if (c.op === 0x0f || c.op === 0x10a) exposed.add("a" + c.arg); }
+      const fp = local("i"); let frame = 0;
+      const room = (size, align = 8) => { align = Math.max(align, 4); frame = Math.ceil(frame / align) * align; const p = frame; frame += size; return p; };
+      const roomFor = (t) => { const l = layout(t); return room(l.size, l.align); };
+      const vars = localTypes.map((t, n) => { const k = kind(t); return k === "S" || exposed.has("l" + n) ? { t, k, frame: roomFor(t), exposed: exposed.has("l" + n) } : { t, k, l: local(k) }; });
+      const cleared = frame; // these start as zero
+      const args = []; const prologue = [];
+      if (!m.static) { const t = owner.def.isStruct ? world.of("ref", owner) : owner; args.push({ t, k: "i", l: sret ? 1 : 0, self: true }); }
+      params.forEach((t, n) => {
+        const k = kind(t), l = paramBase + n, one = k === "S" && single(t);
+        if (k === "S" && !one) args.push({ t, k, l, exposed: exposed.has("a" + args.length) });
+        else if (k === "S" || exposed.has("a" + args.length)) { const a = { t, k, frame: roomFor(t), exposed: exposed.has("a" + args.length) }; prologue.push([a, l, one || t]); args.push(a); } else args.push({ t, k, l });
+      });
+      if (!m.static && exposed.has("a0")) { const a = { t: args[0].t, k: "i", frame: room(4), exposed: true }; prologue.push([a, args[0].l, simple("object")]); args[0] = a; }
+
+      // --- the stack of values
+      let stack = [];
+      const temps = new Map(), scratch = new Map();
+      const temp = (d, k) => { const key = d + k; if (!temps.has(key)) temps.set(key, local(k)); return temps.get(key); };
+      const tempStruct = (d, t) => { const key = d + "S" + t.id; if (!temps.has(key)) temps.set(key, roomFor(t)); return temps.get(key); };
+      const spare = (k, n = 0) => { const key = k + n; if (!scratch.has(key)) scratch.set(key, local(k)); return scratch.get(key); };
+      const push = (k, t) => { const l = temp(stack.length, k); set(l); stack.push({ k, l, t }); };
+      const pushConst = (k, c, more) => stack.push({ k, c, ...more });
+      const pop = () => { if (!stack.length) throw new Error("the stack is empty"); return stack.pop(); };
+      const address = (e) => { if (e.frame !== undefined) { get(fp); if (e.frame) { i32(e.frame); op(0x6a); } } else get(e.l); };
+      const load = (e, want = e.k) => { // puts a value where WebAssembly expects it
+        if (e.c !== undefined) { if (e.k === "i") i32(e.c); else if (e.k === "j") { op(0x42); sleb64(out, e.c); } else if (e.k === "f") { op(0x43); float32.setFloat32(0, e.c, true); for (let n = 0; n < 4; n++) op(float32.getUint8(n)); } else { op(0x44); float32.setFloat64(0, e.c, true); for (let n = 0; n < 8; n++) op(float32.getUint8(n)); } } else if (e.k === "S") { address(e); return; } else get(e.l);
+        if (want !== e.k) convert(e.k, want);
+      };
+      const convert = (from, to) => { const c = { fd: 0xbb, df: 0xb6, ij: 0xac, ji: 0xa7, id: 0xb7, if: 0xb2, jd: 0xb9, jf: 0xb4 }[from + to]; if (!c) throw new Error("cannot use " + from + " as " + to); op(c); };
+      const loadOp = (t, at2 = 0) => { t = plain(t); mem({ bool: 0x2d, u1: 0x2d, i1: 0x2c, char: 0x2f, u2: 0x2f, i2: 0x2e, i8: 0x29, u8: 0x29, r4: 0x2a, r8: 0x2b }[t.k] || 0x28, at2); };
+      const storeOp = (t, at2 = 0) => { t = plain(t); mem({ bool: 0x3a, u1: 0x3a, i1: 0x3a, char: 0x3b, u2: 0x3b, i2: 0x3b, i8: 0x37, u8: 0x37, r4: 0x38, r8: 0x39 }[t.k] || 0x36, at2); };
+      // copies a struct; both addresses are already in variables
+      const copy = (to, toAt, from, fromAt, size) => {
+        if (size > 64) { get(to); if (toAt) { i32(toAt); op(0x6a); } get(from); if (fromAt) { i32(fromAt); op(0x6a); } i32(size); op(0xfc, 10, 0, 0); return; }
+        for (let n = 0; n < size;) { const w = size - n >= 8 ? [8, 0x29, 0x37] : size - n >= 4 ? [4, 0x28, 0x36] : size - n >= 2 ? [2, 0x2f, 0x3b] : [1, 0x2d, 0x3a]; get(to); get(from); mem(w[1], fromAt + n); mem(w[2], toAt + n); n += w[0]; }
+      };
+      const clear = (to, toAt, size) => { if (size > 64) { get(to); if (toAt) { i32(toAt); op(0x6a); } i32(0); i32(size); op(0xfc, 11, 0); return; } for (let n = 0; n < size;) { const w = size - n >= 8 ? [8, 0x37] : size - n >= 4 ? [4, 0x36] : size - n >= 2 ? [2, 0x3b] : [1, 0x3a]; get(to); if (w[0] === 8) op(0x42, 0); else i32(0); mem(w[1], toAt + n); n += w[0]; } };
+      const copyEntry = (e, toLocal, toAt, t) => { if (e.frame !== undefined) copy(toLocal, toAt, fp, e.frame, layout(t).size); else copy(toLocal, toAt, e.l, 0, layout(t).size); };
+      // moves a value off a variable that is about to change
+      const settle = (e, d) => {
+        if (e.k === "S") { const to = tempStruct(d, e.t); if (e.frame === to) return { k: "S", t: e.t, frame: to, own: true }; copyEntry(e, fp, to, e.t); return { k: "S", t: e.t, frame: to, own: true }; }
+        const l = temp(d, e.k); if (e.l !== l) { load(e); set(l); } return { k: e.k, l, t: e.t };
+      };
+      const spill = (hit) => { stack.forEach((e, d) => { if (e.c === undefined && hit(e)) stack[d] = settle(e, d); }); };
+      // a place for a result that none of these values is in
+      const clearRoom = (t, busy) => {
+        const size = layout(t).size, hit = (p) => busy.some((e) => e && e.k === "S" && e.frame !== undefined && e.frame < p + size && p < e.frame + layout(e.t).size);
+        for (const d of [stack.length, stack.length + "r", stack.length + "s"]) { const p = tempStruct(d, t); if (!hit(p)) return p; }
+        throw new Error("no room for a result");
+      };
+      const pushStruct = (t) => { const e = { k: "S", t, frame: tempStruct(stack.length, t), own: true }; stack.push(e); return e; };
+      // reads what is at an address (the address is on WebAssembly's stack)
+      const pushFrom = (t, at2 = 0) => {
+        if (kind(t) === "S") { const p = spare("i", 9); set(p); const e = pushStruct(t); copy(fp, e.frame, p, at2, layout(t).size); } else { loadOp(t, at2); push(kind(t), t); }
+      };
+      // writes e to an address held in a variable
+      const storeTo = (l, at2, t, e) => { if (kind(t) === "S") copyEntry(e, l, at2, t); else { get(l); load(e, kind(t)); storeOp(t, at2); } };
+
+      // --- things from the game, filled in the first time the function runs
+      const needed = new Set();
+      const slot = (what, x, more) => { const a = link.slot(what, x, more); needed.add(a); i32(a); mem(0x28, 0); };
+      const ready = (t) => { const c = spare("i", 8); slot("class", t); tee(c); mem(0x28, KLASS.ready); op(0x45, 0x04, 0x40); get(c); imp("initClass"); op(0x0b); return c; };
+      const nullCheck = (e) => { if (e.self || e.sure || (e.l !== undefined && !m.static && !exposed.has("a0") && e.l === args[0].l && !changesThis)) return; if (e.c !== undefined && e.c !== 0) return; load(e); op(0x45, 0x04, 0x40); imp("nullError"); op(0x00, 0x0b); };
+      const changesThis = code.some((c) => (c.op === 0x10 || c.op === 0x10b) && c.arg === 0);
+      const gone = (what) => { note("missing: " + what, f.name); emitFail(out, "System.MissingMethodException", "The browser version of the game does not have " + what); op(0x00); };
+      const pushAny = (t) => { if (t.k === "void") return; const k = kind(t); if (k === "S") { const e = pushStruct(t); clear(fp, e.frame, layout(t).size); } else pushConst(k, k === "j" ? 0n : 0, { t }); };
+
+      // the address of a function, for a delegate
+      function pointTo(r) {
+        const on = ft(r.owner), given = r.margs.map(ft);
+        if (!r.m.game && !r.m.abstract && ((on.args && on.args.length) || given.length)) functionFor(r.m, on, given); // so that the game finds its code
+        slot("method", { m: r.m, owner: on, margs: given }); push("i");
+      }
+      // --- calls
+      function callMethod(c, virtual, constrained, make) {
+        const ref = classes.member(m.plugin, c.arg);
+        callFound(ref, virtual, constrained, make);
+        if (ref.makes && !make) { // "new" for a struct that is already in its place
+          const made = pop(), place = pop(); if (made.k !== "S") return;
+          const l = spare("i", 6); load(place); set(l); storeTo(l, 0, made.t, made); return;
+        }
+        if (!ref.wanted || make || ref.array || ref.missing) return;
+        // Another version of a mod may have the same function with and without a result.
+        const wants = ref.wanted.k !== "void", gives = ref.m.returns.k !== "void";
+        if (wants && !gives) { const t = fill(fill(ref.wanted, ref.owner.args, ref.margs), owner.args, margs); if (t.k === "bool") pushConst("i", 1); else pushAny(t); } else if (gives && !wants) pop();
+      }
+      function callFound(ref, virtual, constrained, make) {
+        if (ref.array) return arrayCall(ref, make);
+        if (ref.missing) { const sig = ref.sig || { params: [], returns: simple("void"), self: false }; for (const _ of sig.params) pop(); if (sig.self && !make) pop(); gone(ref.missing); if (make) pushAny(ft(ref.owner)); else pushAny(fill(fill(sig.returns, ref.owner.args, ref.margs || []), owner.args, margs)); return; }
+        if (ref.extra) virtual = make = false, constrained = null;
+        const on = ft(ref.owner), cm = ref.m, cargs = ref.margs.map(ft), def = cm.owner;
+        const ps = cm.params.map((p) => fill(p, on.args, cargs)), back = fill(cm.returns, on.args, cargs);
+        if (intrinsic(def, cm, on, cargs, ps, back, make)) return;
+        const given = ps.map(() => pop()).reverse(), d0 = stack.length;
+        let self = null, made = null;
+        if (make) {
+          if (def.isStruct) { made = { k: "S", t: on, frame: clearRoom(on, given), own: true }; clear(fp, made.frame, layout(on).size); self = { k: "i", l: spare("i", 7) }; address(made); set(self.l); } else if (def.fullName === "System.String") self = { k: "i", c: 0 };
+          else { if (def.hasCctor) ready(on); slot("class", on); imp("newObject"); const l = temp(stack.length + given.length + 1, "i"); set(l); self = { k: "i", l, sure: true }; }
+        } else if (!cm.static) self = pop();
+        let target = cm, how = virtual && cm.virtual && !cm.final && !(def.flags & 0x100) ? "virtual" : "direct", holderType = on;
+        if (constrained && self) {
+          const t = constrained;
+          if (!isValue(t)) { load(self); loadOp(simple("object")); const l = temp(d0 + given.length + 1, "i"); set(l); self = { k: "i", l }; } else {
+            // a struct: use its own function if it has one, otherwise put it in a box
+            const own = ownVersion(t, cm, on);
+            if (own) { target = own.m; holderType = own.owner; how = "direct"; } else { slot("class", t); load(self); imp("box"); const l = temp(d0 + given.length + 1, "i"); set(l); self = { k: "i", l, sure: true }; }
+          }
+        }
+        if (self && self.k === "S") { const l = temp(d0 + given.length + 1, "i"); address(self); set(l); self = { k: "i", l }; }
+        if (self && !make && !target.owner.isStruct) nullCheck(self);
+        if (target.static && target.owner.hasCctor && target.owner !== m.owner) ready(holderType);
+        const result = invoke(target, holderType, cargs, how, self, given, ps, back, make && def.fullName === "System.String");
+        if (make) { if (def.isStruct) stack.push(made); else if (def.fullName !== "System.String") { load(self); push("i", on); } else result(); } else result();
+      }
+      // the function a struct has for a virtual call, without boxing it
+      function ownVersion(t, cm, on) {
+        const d = t.def || world.defOf(t);
+        if (!d) return null;
+        const table = classes.vtable(t); let n = cm.slot;
+        if (cm.owner.isInterface) { const x = table.faces.find((q) => q[0] === on); if (!x) return null; n += x[1]; }
+        const e = table.entries[n];
+        return e && e.m.owner === d && !e.m.genericCount ? { m: e.m, owner: t } : null;
+      }
+      // every class of the plugins that has its own version of a generic virtual function
+      function genericVersions(cm, on) {
+        const found = [];
+        for (const p of classes.plugins) for (const d of p.defs) {
+          if (d.broken || d.genericCount || d.isInterface || d === cm.owner) continue;
+          const type = named(d), table = classes.vtable(type); let at = cm.slot;
+          if (cm.owner.isInterface) { const x = table.faces.find((q) => q[0] === on); if (!x) continue; at += x[1]; } else if (![...classes.chain(type)].includes(on)) continue;
+          const e = table.entries[at];
+          if (e && e.m.genericCount === cm.genericCount && !e.m.abstract && !e.m.game && (cm.owner.isInterface || e.m.owner === d)) found.push({ type, m: e.m, owner: e.owner || type, depth: [...classes.chain(type)].length });
+        }
+        return found.sort((a, b) => b.depth - a.depth);
+      }
+      function invoke(cm, on, cargs, how, self, given, ps, back) {
+        const generic = (on.args && on.args.length > 0) || cargs.length > 0, shape = generic && cm.game ? world.shared(cm) : null, loose = shape && (shape.params.includes("A") || shape.back === "A");
+        const plainSig = signature(!cm.static, ps, back), retKind = back.k === "void" ? "v" : kind(back), retTravel = travel(back);
+        const into = retKind === "S" ? clearRoom(back, [...given, self, ...stack]) : 0;
+        const same = (e) => { // the other function may change the struct it gets
+          if (e.own) return e; const n = { k: "S", t: e.t, frame: roomOnce("arg" + given.indexOf(e), e.t) }; copyEntry(e, fp, n.frame, e.t); return n;
+        };
+        const plainArgs = () => { if (self) load(self); given.forEach((e, n) => { const t = ps[n], k = kind(t); if (k === "S") { const one = single(t); if (one) { address(e); loadOp(one); } else { const c = same(e); address(c); } } else load(e, k); }); };
+        // afterwards the result is either in the frame (structs) or on WebAssembly's stack
+        const plainCall = (emitCall, last) => { if (retTravel === "S") { get(fp); i32(into); op(0x6a); } plainArgs(); last(); emitCall(plainSig); if (retKind === "S" && retTravel !== "S") { const k = retTravel, l = spare(k, 5); set(l); get(fp); get(l); storeOp(single(back), into); } };
+        const keep = () => { if (retKind !== "v" && retKind !== "S") set(temp(stack.length, retKind)); };
+        const sharedCall = (emitCall, last) => {
+          const s = shape;
+          if (s.back === "S") { get(fp); i32(into); op(0x6a); }
+          if (self) load(self);
+          given.forEach((e, n) => {
+            const t = ps[n], k = kind(t);
+            if (s.params[n] === "A") { if (!isValue(t)) load(e, "i"); else if (k === "S") { const c = same(e); address(c); } else { const p = roomOnce("box" + n, t); get(fp); load(e, k); storeOp(t, p); get(fp); i32(p); op(0x6a); } } else if (k === "S") { const one = single(t); if (one) { address(e); loadOp(one); } else address(same(e)); } else load(e, k);
+          });
+          let back2 = 0;
+          if (s.back === "A") { back2 = retKind === "S" ? into : roomOnce("back", back); get(fp); i32(back2); op(0x6a); }
+          last(); emitCall(s.sig);
+          if (s.back === "A" && retKind !== "S" && retKind !== "v") { get(fp); loadOp(back, back2); } else if (retKind === "S" && s.back !== "A" && s.back !== "S") { const l = spare(s.back, 5); set(l); get(fp); get(l); storeOp(single(back), into); }
+        };
+        // the way that always works: all values by address, through the function's own "invoker"
+        const openCall = (info) => {
+          const list = given.length ? roomOnce("values" + given.length, world.of("list", simple("object")), given.length * 4) : 0; let back2 = into;
+          given.forEach((e, n) => { const t = ps[n], k = kind(t); get(fp); if (!isValue(t)) load(e, "i"); else if (k === "S") address(same(e)); else { const p = roomOnce("box" + n, t); get(fp); load(e, k); storeOp(t, p); get(fp); i32(p); op(0x6a); } mem(0x36, list + n * 4); });
+          if (retKind !== "v" && retKind !== "S") back2 = roomOnce("back", back);
+          get(info); mem(0x28, INFO.virtual); get(info); load(self); get(fp); i32(list); op(0x6a); get(fp); i32(back2); op(0x6a); get(info); mem(0x28, INFO.invoker); op(0x11); leb(out, T("viiiii")); op(0);
+          if (retKind !== "v" && retKind !== "S") { get(fp); loadOp(back, back2); }
+        };
+        const finish = () => { if (retKind === "v") return; if (retKind === "S") stack.push({ k: "S", t: back, frame: into, own: true }); else stack.push({ k: retKind, l: temp(stack.length, retKind), t: back }); };
+        const indirect = (place) => (sig) => { place(); op(0x11); leb(out, T(sig)); op(0); };
+        if (how === "virtual" && cm.genericCount) {
+          // The game's tables have no place for these, so ask the object what it is, the youngest class first.
+          const versions = cm.game ? [] : genericVersions(cm, on), base = !cm.abstract && !cm.owner.isInterface && !cm.game;
+          if (!versions.length && !base) { gone(cm.owner.fullName + "." + cm.name + " (generic and virtual)"); return () => pushAny(back); }
+          const run = (v) => { const g = functionFor(v.m, v.owner, cargs); plainCall(() => call(g.index), () => i32(0)); keep(); };
+          for (const v of versions) { load(self); slot("class", v.type); call(helper("is")); op(0x04, 0x40); run(v); op(0x05); }
+          if (base) run({ m: cm, owner: on }); else emitFail(out, "System.MissingMethodException", "No version of " + cm.owner.fullName + "." + cm.name + " fits this object");
+          for (const _ of versions) op(0x0b);
+          return finish;
+        }
+        if (how === "virtual") {
+          const d = spare("i", 3), info = spare("i", 4);
+          if (cm.owner.isInterface) { load(self); slot("class", on); i32(cm.slot); call(helper("face")); } else { load(self); mem(0x28, 0); i32(KLASS.vtable + cm.slot * 8); op(0x6a); }
+          tee(d); mem(0x28, 4); set(info);
+          const place = spare("i", 2); get(d); mem(0x28, 0); set(place);
+          const last = () => get(info), go = indirect(() => get(place));
+          // Someone else's version may want its values the other way; its record says so.
+          if (loose) { get(info); mem(0x2d, INFO.bits); i32(8); op(0x71, 0x04, 0x40); openCall(info); keep(); op(0x05); plainCall(go, last); keep(); op(0x0b); } else { plainCall(go, last); keep(); }
+          return finish;
+        }
+        if (!cm.game) { const g = functionFor(cm, on, cargs); plainCall(() => call(g.index), () => i32(0)); keep(); return finish; }
+        if (!generic) { if (!cm.code) { gone(cm.owner.fullName + "." + cm.name); return () => pushAny(back); } plainCall(indirect(() => i32(cm.code)), () => i32(0)); keep(); return finish; }
+        const which = world.version(cm, on.args || [], cargs);
+        if (!which) { gone(cm.owner.fullName + "." + cm.name); return () => pushAny(back); }
+        const info = spare("i", 4); slot("method", { m: cm, owner: on, margs: cargs }); set(info);
+        const go = indirect(() => i32(which.code));
+        if (which.how === "plain" || !loose) plainCall(go, () => get(info)); else sharedCall(go, () => get(info));
+        keep();
+        return finish;
+      }
+      const once = new Map(), roomOnce = (key, t, size) => { key += ":" + t.id; if (!once.has(key)) once.set(key, size ? room(size) : roomFor(t)); return once.get(key); };
+
+      // --- a few functions are simpler to write out than to call
+      function intrinsic(def, cm, on, cargs, ps, back, make) {
+        const n = def.fullName;
+        if (n === "System.Object" && cm.name === ".ctor" && !make) { pop(); return true; }
+        if (n === "System.Runtime.CompilerServices.RuntimeHelpers" && cm.name === "InitializeArray") {
+          const field = pop(), list = pop(); if (!field.data) throw new Error("unknown array contents");
+          const size = layout(field.data.type).size, from = link.data(dll.bytes.subarray(dll.place(m.plugin.data.get(field.data.row)), dll.place(m.plugin.data.get(field.data.row)) + size));
+          load(list); i32(ARRAY.data); op(0x6a); i32(from); i32(size); op(0xfc, 10, 0, 0); return true;
+        }
+        // The browser can't look back along the calls, but who asks is known here.
+        if (n === "System.Reflection.Assembly" && /^Get(Executing|Calling)Assembly$/.test(cm.name) && !m.plugin.extra) {
+          const type = world.byName.get("System.Type"), of = (name) => type.methods.find((q) => q.name === name), T = named(type);
+          handle("Type", () => slot("type", named(m.plugin.defs[0])));
+          invoke(of("GetTypeFromHandle"), T, [], "direct", null, [pop()], of("GetTypeFromHandle").params, T)();
+          invoke(of("get_Assembly"), T, [], "virtual", pop(), [], [], back)(); return true;
+        }
+        if (n === "System.Reflection.MethodBase" && cm.name === "GetCurrentMethod" && !m.plugin.extra) {
+          const q = def.methods.find((x) => x.name === "GetMethodFromHandle" && x.count === 1);
+          handle("Method", () => slot("method", { m, owner, margs })); invoke(q, on, [], "direct", null, [pop()], q.params, back)(); return true;
+        }
+        if (n === "System.String" && make) { const build = def.methods.find((q) => q.name === "CreateString" && q.count === ps.length && q.params.every((p, k) => p === ps[k])); if (!build) return false; const given = ps.map(() => pop()).reverse(); invoke(build, on, [], "direct", build.static ? null : { k: "i", c: 0 }, given, ps, simple("string"))(); return true; }
+        if (n === "System.Threading.Interlocked" && (cm.name === "CompareExchange" || cm.name === "Exchange") && kind(back) !== "S") { // nothing else runs at the same time
+          const t = back, k = kind(t), compare = cm.name === "CompareExchange" ? pop() : null, value = pop(), place = pop(), old = spare(k, 6);
+          load(place); loadOp(t); set(old);
+          if (compare) { get(old); load(compare, k); op({ i: 0x46, j: 0x51, f: 0x5b, d: 0x61 }[k], 0x04, 0x40); }
+          load(place); load(value, k); storeOp(t); if (compare) op(0x0b);
+          get(old); push(k, t); return true;
+        }
+        if (n === "System.Nullable`1" && !make && !cm.static) {
+          const l = layout(on).offsets, names = [...l.keys()], has = l.get(names.find((x) => /has/i.test(x))), val = l.get(names.find((x) => !/has/i.test(x)));
+          if (cm.name === "get_HasValue") { const s = pop(); load(s); mem(0x2d, has); push("i", simple("bool")); return true; }
+          if (cm.name === "GetValueOrDefault" && !ps.length) { const s = pop(); load(s); pushFrom(on.args[0], val); return true; }
+        }
+        if (n === "System.Nullable`1" && make && ps.length === 1) { const e = pop(), l = layout(on).offsets, names = [...l.keys()], s = pushStruct(on); clear(fp, s.frame, layout(on).size); get(fp); i32(1); mem(0x3a, s.frame + l.get(names.find((x) => /has/i.test(x)))); storeTo(fp, s.frame + l.get(names.find((x) => !/has/i.test(x))), on.args[0], e); return true; }
+        if ((n === "System.Math" || n === "UnityEngine.Mathf") && ps.length === 1 && ps[0] === back) {
+          const k = kind(back), o = { d: { Sqrt: 0x9f, Abs: 0x99, Floor: 0x9c, Ceiling: 0x9b }, f: { Sqrt: 0x91, Abs: 0x8b, Floor: 0x8e, Ceil: 0x8d } }[k]; if (o && o[cm.name]) { load(pop(), k); op(o[cm.name]); push(k, back); return true; }
+        }
+        return false;
+      }
+      // arrays with more than one dimension: int[,]
+      function arrayCall(ref, make) {
+        const t = ft(ref.owner), el = t.of, rank = t.rank, put = ref.array === "Set" ? pop() : null, size = layout(el).size;
+        if (make) {
+          const sizes = Array.from({ length: ref.sig.params.length }, () => pop()).reverse(), p = room(rank * 4); if (sizes.length !== rank) throw new Error("array with lower bounds");
+          sizes.forEach((e, n) => { get(fp); load(e, "i"); mem(0x36, p + n * 4); }); slot("class", t); get(fp); i32(p); op(0x6a); imp("gridArray"); push("i", t); return;
+        }
+        const places = Array.from({ length: rank }, () => pop()).reverse(), list = pop(), n = spare("i", 6), bounds = spare("i", 5); nullCheck(list);
+        load(list); mem(0x28, ARRAY.bounds); set(bounds);
+        places.forEach((e, k) => { load(e, "i"); get(bounds); mem(0x28, k * 8); op(0x4f, 0x04, 0x40); imp("rangeError"); op(0x00, 0x0b); if (k) { get(n); get(bounds); mem(0x28, k * 8); op(0x6c); } load(e, "i"); if (k) op(0x6a); set(n); });
+        get(n); i32(size); op(0x6c); load(list); op(0x6a); i32(ARRAY.data); op(0x6a);
+        if (ref.array === "Get") pushFrom(el); else if (ref.array === "Address") push("i"); else { const l = spare("i", 7); set(l); storeTo(l, 0, el, put); }
+      }
+
+      // --- arrays with one dimension
+      function element(t) { // leaves the address of an element
+        const i = pop(), list = pop(), size = layout(t).size; nullCheck(list);
+        load(i, "i"); load(list); mem(0x28, ARRAY.length); op(0x4f, 0x04, 0x40); imp("rangeError"); op(0x00, 0x0b);
+        load(list); load(i, "i"); if (size > 1) { if ((size & (size - 1)) === 0) { i32(31 - Math.clz32(size)); op(0x74); } else { i32(size); op(0x6c); } } op(0x6a);
+      }
+      const ELEMENT = { 0x90: "i1", 0x91: "u1", 0x92: "i2", 0x93: "u2", 0x94: "i4", 0x95: "u4", 0x96: "i8", 0x97: "i", 0x98: "r4", 0x99: "r8", 0x9a: "object", 0x9b: "i", 0x9c: "i1", 0x9d: "i2", 0x9e: "i4", 0x9f: "i8", 0xa0: "r4", 0xa1: "r8", 0xa2: "object" };
+      const INDIRECT = { 0x46: "i1", 0x47: "u1", 0x48: "i2", 0x49: "u2", 0x4a: "i4", 0x4b: "u4", 0x4c: "i8", 0x4d: "i", 0x4e: "r4", 0x4f: "r8", 0x50: "object", 0x51: "object", 0x52: "i1", 0x53: "i2", 0x54: "i4", 0x55: "i8", 0x56: "r4", 0x57: "r8", 0xdf: "i" };
+
+      // --- numbers
+      const widest = (a, b) => (a.k === b.k ? a.k : "df".includes(a.k) && "df".includes(b.k) ? "d" : a.k === "j" || b.k === "j" ? "j" : a.k === "S" || b.k === "S" ? "S" : "df".includes(a.k) ? a.k : b.k);
+      const MATH = { 0x58: [0x6a, 0x7c, 0x92, 0xa0], 0x59: [0x6b, 0x7d, 0x93, 0xa1], 0x5a: [0x6c, 0x7e, 0x94, 0xa2], 0x5b: [0x6d, 0x7f, 0x95, 0xa3], 0x5c: [0x6e, 0x80], 0x5d: [0x6f, 0x81], 0x5e: [0x70, 0x82], 0x5f: [0x71, 0x83], 0x60: [0x72, 0x84], 0x61: [0x73, 0x85], 0x62: [0x74, 0x86], 0x63: [0x75, 0x87], 0x64: [0x76, 0x88] };
+      const COMPARE = { eq: [0x46, 0x51, 0x5b, 0x61], ne: [0x47, 0x52, 0x5c, 0x62], lt: [0x48, 0x53, 0x5d, 0x63], ltu: [0x49, 0x54], gt: [0x4a, 0x55, 0x5e, 0x64], gtu: [0x4b, 0x56], le: [0x4c, 0x57, 0x5f, 0x65], leu: [0x4d, 0x58], ge: [0x4e, 0x59, 0x60, 0x66], geu: [0x4f, 0x5a] };
+      const KI = { i: 0, j: 1, f: 2, d: 3 };
+      function math(o) {
+        const b = pop(), a = pop(), k = o >= 0x62 && o <= 0x64 ? a.k : widest(a, b), n = KI[k];
+        if ((o === 0x5b || o === 0x5d || o === 0x5c || o === 0x5e) && n < 2) {
+          if (b.c === undefined || !b.c) { load(b, k); op(k === "j" ? 0x50 : 0x45, 0x04, 0x40); emitFail(out, "System.DivideByZeroException", "Attempted to divide by zero."); op(0x00, 0x0b); }
+          if ((o === 0x5b || o === 0x5d) && (b.c === undefined || Number(b.c) === -1)) { // the one division that does not fit
+            const r = temp(stack.length, k), bb = spare(k, 4); load(b, k); tee(bb); if (k === "j") op(0x42, 0x7f, 0x51); else { i32(-1); op(0x46); } op(0x04, 0x40); if (o === 0x5b) { if (k === "j") op(0x42, 0); else i32(0); load(a, k); op(k === "j" ? 0x7d : 0x6b); } else if (k === "j") op(0x42, 0); else i32(0);
+            set(spare(k, 3)); op(0x05); load(a, k); get(bb); op(MATH[o][n]); set(spare(k, 3)); op(0x0b); get(spare(k, 3)); push(k); return;
+          }
+        }
+        if (o === 0x5d && n > 1) { // a % b for broken numbers: a - trunc(a / b) * b, and a itself if b has no end
+          const x = spare("d", 1), y = spare("d", 2); load(a, "d"); set(x); load(b, "d"); set(y); get(x); get(x); get(y); op(0xa3, 0x9d); get(y); op(0xa2, 0xa1); get(x); op(0xa6); get(x); get(y); op(0x99, 0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x7f, 0x62, 0x1b); if (k === "f") op(0xb6); push(k); return;
+        }
+        load(a, k); if (o >= 0x62 && o <= 0x64) { load(b, "i"); if (k === "j") op(0xad); } else load(b, k);
+        if (MATH[o][n] === undefined) throw new Error("unknown sum");
+        op(MATH[o][n]); push(k, a.t && a.t.k === "ref" ? a.t : undefined);
+      }
+      const OVERFLOW = { 0xd6: [0x7c, 1], 0xd7: [0x7c, 0], 0xd8: [0x7e, 1], 0xd9: [0x7e, 0], 0xda: [0x7d, 1], 0xdb: [0x7d, 0] };
+      const tooBig = () => { emitFail(out, "System.OverflowException", "Arithmetic operation resulted in an overflow."); op(0x00, 0x0b); };
+      function checkedMath(o) {
+        const b = pop(), a = pop(), [w, signed] = OVERFLOW[o], k = widest(a, b);
+        if (k === "j") { load(a, k); load(b, k); op(w); push("j"); return; }
+        const r = spare("j", 1), x = signed ? 0xac : 0xad; load(a, "i"); op(x); load(b, "i"); op(x, w); tee(r); get(r); op(0xa7, x, 0x52, 0x04, 0x40); tooBig(); get(r); op(0xa7); push("i");
+      }
+      function compare(name, a, b) { // leaves 0 or 1
+        const k = widest(a, b), n = KI[k]; if (k === "S") throw new Error("compares structs");
+        load(a, k); load(b, k);
+        if (n > 1 && name.endsWith("u")) { op(COMPARE[{ ltu: "ge", gtu: "le", leu: "gt", geu: "lt" }[name]][n], 0x45); return; } // also true if one of them is not a number
+        op(COMPARE[name][n]);
+      }
+      // [what it becomes, from unsigned]
+      const CONVERT = { 0x67: "i1", 0x68: "i2", 0x69: "i4", 0x6a: "i8", 0x6b: "r4", 0x6c: "r8", 0x6d: "u4", 0x6e: "u8", 0x76: "r8u", 0xd1: "u2", 0xd2: "u1", 0xd3: "i", 0xe0: "u", 0x82: "i1", 0x83: "i2", 0x84: "i4", 0x85: "i8u", 0x86: "u1", 0x87: "u2", 0x88: "u4", 0x89: "u8", 0x8a: "i", 0x8b: "u", 0xb3: "i1", 0xb4: "u1", 0xb5: "i2", 0xb6: "u2", 0xb7: "i4", 0xb8: "u4", 0xb9: "i8", 0xba: "u8", 0xd4: "i", 0xd5: "u" };
+      function conversion(o) {
+        const e = pop(), to = CONVERT[o], fromUnsigned = (o >= 0x82 && o <= 0x8b) || o === 0x76, F = e.k === "f" || e.k === "d"; load(e);
+        if (to === "r4" || to === "r8" || to === "r8u") {
+          const k = to === "r4" ? "f" : "d"; if (F) { if (e.k !== k) convert(e.k, k); } else op(k === "f" ? (e.k === "i" ? 0xb2 : 0xb4) : fromUnsigned ? (e.k === "i" ? 0xb8 : 0xba) : e.k === "i" ? 0xb7 : 0xb9);
+          push(k, simple(k === "f" ? "r4" : "r8")); return;
+        }
+        if (to === "i8" || to === "u8" || to === "i8u") { if (F) op(0xfc, (e.k === "f" ? 4 : 6) + (to === "u8" ? 1 : 0)); else if (e.k === "i") op(to === "u8" || fromUnsigned ? 0xad : 0xac); push("j"); return; }
+        if (F) { // by way of 64 bits, like a processor does it
+          op(0xfc, e.k === "f" ? 4 : 6, 0xa7);
+        } else if (e.k === "j") op(0xa7);
+        if (to === "i1") op(0xc0); else if (to === "i2") op(0xc1); else if (to === "u1") { i32(255); op(0x71); } else if (to === "u2") { i32(65535); op(0x71); }
+        push("i");
+      }
+
+      // --- one instruction; returns true if it ends the block
+      let constrained = null;
+      function instruction(c) {
+        const o = c.op;
+        const readVar = (x) => { if (x.k === "S") { const e = { k: "S", t: x.t, frame: x.frame, l: x.l, from: x }; if (x.exposed) stack.push(settle(e, stack.length)); else stack.push(e); } else if (x.frame !== undefined) { get(fp); loadOp(x.t, x.frame); push(x.k, x.t); } else stack.push({ k: x.k, l: x.l, t: x.t, self: x.self && !changesThis }); };
+        const writeVar = (x) => { const e = pop(); if (x.k === "S") { spill((q) => q.from === x); if (e.frame !== undefined && e.frame === x.frame) return; if (x.frame !== undefined) copyEntry(e, fp, x.frame, x.t); else copyEntry(e, x.l, 0, x.t); } else if (x.frame !== undefined) { get(fp); load(e, x.k); storeOp(x.t, x.frame); } else { spill((q) => q.l === x.l); load(e, x.k); narrow(x.t); set(x.l); } };
+        const narrow = (t) => { t = plain(t); if (t.k === "i1") op(0xc0); else if (t.k === "i2") op(0xc1); else if (t.k === "u1" || t.k === "bool") { i32(255); op(0x71); } else if (t.k === "u2" || t.k === "char") { i32(65535); op(0x71); } };
+        const addressOf = (x) => { if (x.frame !== undefined) { get(fp); i32(x.frame); op(0x6a); } else get(x.l); push("i", world.of("ref", x.t)); stack[stack.length - 1].sure = true; };
+        if (o >= 0x02 && o <= 0x05) { readVar(args[o - 2]); return; }
+        if (o >= 0x06 && o <= 0x09) { readVar(vars[o - 6]); return; }
+        if (o >= 0x0a && o <= 0x0d) { writeVar(vars[o - 10]); return; }
+        if (o >= 0x15 && o <= 0x1e) { pushConst("i", o - 0x16); return; }
+        if (MATH[o]) { math(o); return; }
+        if (OVERFLOW[o]) { checkedMath(o); return; }
+        if (CONVERT[o]) { conversion(o); return; }
+        if (ELEMENT[o]) { const t = simple(ELEMENT[o]); if (o <= 0x9a) { element(t); pushFrom(t, ARRAY.data); } else { const e = pop(); element(t); load(e, kind(t)); storeOp(t, ARRAY.data); } return; }
+        if (INDIRECT[o]) { const t = simple(INDIRECT[o]); if (o <= 0x50) { const p = pop(); nullCheck(p); load(p); pushFrom(t); } else { const e = pop(), p = pop(); nullCheck(p); load(p); load(e, kind(t)); storeOp(t); } return; }
+        switch (o) {
+          case 0x00: case 0x01: case 0x112: case 0x113: case 0x114: case 0x119: case 0x11e: return;
+          case 0x0e: case 0x109: readVar(args[c.arg]); return;
+          case 0x0f: case 0x10a: addressOf(args[c.arg]); return;
+          case 0x10: case 0x10b: writeVar(args[c.arg]); return;
+          case 0x11: case 0x10c: readVar(vars[c.arg]); return;
+          case 0x12: case 0x10d: addressOf(vars[c.arg]); return;
+          case 0x13: case 0x10e: writeVar(vars[c.arg]); return;
+          case 0x14: pushConst("i", 0, { t: simple("object") }); return;
+          case 0x1f: case 0x20: pushConst("i", c.arg); return;
+          case 0x21: pushConst("j", c.arg); return;
+          case 0x22: pushConst("f", c.arg); return;
+          case 0x23: pushConst("d", c.arg); return;
+          case 0x25: { const e = stack[stack.length - 1]; if (e.own) e.own = false; stack.push({ ...e, own: false }); return; }
+          case 0x26: pop(); return;
+          case 0x28: callMethod(c, false, constrained, false); constrained = null; return;
+          case 0x6f: callMethod(c, true, constrained, false); constrained = null; return;
+          case 0x73: callMethod(c, false, null, true); return;
+          case 0x65: { const e = pop(); if (e.k === "i") { i32(0); load(e); op(0x6b); } else if (e.k === "j") { op(0x42, 0); load(e); op(0x7d); } else { load(e); op(e.k === "f" ? 0x8c : 0x9a); } push(e.k); return; }
+          case 0x66: { const e = pop(); load(e); if (e.k === "i") { i32(-1); op(0x73); } else op(0x42, 0x7f, 0x85); push(e.k); return; }
+          case 0x70: { const from = pop(), to = pop(), t = ft(classes.tokenType(m.plugin, c.arg)), a = spare("i", 5), b = spare("i", 6); load(from); set(a); load(to); set(b); copy(b, 0, a, 0, layout(t).size); return; }
+          case 0x71: { const p = pop(), t = ft(classes.tokenType(m.plugin, c.arg)); nullCheck(p); load(p); pushFrom(t); return; }
+          case 0x81: { const e = pop(), p = pop(), t = ft(classes.tokenType(m.plugin, c.arg)), l = spare("i", 6); nullCheck(p); load(p); set(l); storeTo(l, 0, t, e); return; }
+          case 0x115: { const p = pop(), t = ft(classes.tokenType(m.plugin, c.arg)), l = spare("i", 6); load(p); set(l); clear(l, 0, layout(t).size); return; }
+          case 0x11c: pushConst("i", layout(ft(classes.tokenType(m.plugin, c.arg))).size); return;
+          case 0x72: slot("text", dll.userString(c.arg & 0xffffff)); push("i", simple("string")); stack[stack.length - 1].sure = true; return;
+          case 0x74: case 0x75: { const e = pop(), t = ft(classes.tokenType(m.plugin, c.arg)); if (t.def && t.def.missing) { if (o === 0x74) gone(t.def.name); pushConst("i", 0, { t: simple("object") }); return; } load(e); slot("class", t); call(helper(o === 0x74 ? "cast" : "is")); push("i", t); return; }
+          case 0x79: case 0xa5: {
+            const e = pop(), t = ft(classes.tokenType(m.plugin, c.arg));
+            if (o === 0xa5 && !isValue(t)) { load(e); slot("class", t); call(helper("cast")); push("i", t); return; }
+            if (t.def && t.def.fullName === "System.Nullable`1") { const s = pushStruct(t), l = layout(t).offsets, names = [...l.keys()], has = l.get(names.find((x) => /has/i.test(x))), val = l.get(names.find((x) => !/has/i.test(x))), src = spare("i", 6); clear(fp, s.frame, layout(t).size); load(e); tee(src); op(0x04, 0x40); get(fp); i32(1); mem(0x3a, s.frame + has); copy(fp, s.frame + val, src, 8, layout(t.args[0]).size); op(0x0b); return; }
+            nullCheck(e); load(e); mem(0x28, 0); slot("class", t); op(0x47, 0x04, 0x40); load(e); slot("class", t); call(helper("cast")); op(0x1a, 0x0b);
+            load(e); if (o === 0x79) { i32(8); op(0x6a); push("i"); } else pushFrom(t, 8); return;
+          }
+          case 0x8c: {
+            const e = pop(), t = ft(classes.tokenType(m.plugin, c.arg)); if (!isValue(t)) { stack.push(e); return; }
+            slot("class", t); if (e.k === "S") address(e); else { const p = roomOnce("boxing", t); get(fp); load(e, kind(t)); storeOp(t, p); get(fp); i32(p); op(0x6a); } imp("box"); push("i", t); stack[stack.length - 1].sure = !(t.def && t.def.fullName === "System.Nullable`1"); return;
+          }
+          case 0x8d: { const e = pop(), t = ft(classes.tokenType(m.plugin, c.arg)); slot("class", world.of("list", t)); load(e, "i"); imp("newArray"); push("i", world.of("list", t)); stack[stack.length - 1].sure = true; return; }
+          case 0x8e: { const e = pop(); nullCheck(e); load(e); mem(0x28, ARRAY.length); push("i"); return; }
+          case 0x8f: { const t = ft(classes.tokenType(m.plugin, c.arg)); element(t); i32(ARRAY.data); op(0x6a); push("i", world.of("ref", t)); stack[stack.length - 1].sure = true; return; }
+          case 0xa3: { const t = ft(classes.tokenType(m.plugin, c.arg)); element(t); pushFrom(t, ARRAY.data); return; }
+          case 0xa4: { const e = pop(), t = ft(classes.tokenType(m.plugin, c.arg)), l = spare("i", 6); element(t); set(l); storeTo(l, ARRAY.data, t, e); return; }
+          case 0x7b: case 0x7c: case 0x7d: return field(c, o);
+          case 0x7e: case 0x7f: case 0x80: return staticField(c, o);
+          case 0xd0: return token(c);
+          case 0x106: { const r = classes.member(m.plugin, c.arg); if (r.missing || (r.extra && r.m.params.length)) { gone(r.missing || r.m.name); pushConst("i", 0); return; }
+            pointTo(r); return; }
+          case 0x107: {
+            const r = classes.member(m.plugin, c.arg), e = pop(); if (r.missing || r.extra) { gone(r.missing || r.m.name); pushConst("i", 0); return; }
+            if (!r.m.virtual || r.m.final) { pointTo(r); return; }
+            nullCheck(e); load(e); if (r.m.owner.isInterface) { slot("class", ft(r.owner)); i32(r.m.slot); call(helper("face")); } else { mem(0x28, 0); i32(KLASS.vtable + r.m.slot * 8); op(0x6a); } mem(0x28, 4); push("i"); return;
+          }
+          case 0x101: case 0x102: case 0x103: case 0x104: case 0x105: { const b = pop(), a = pop(); compare({ 0x101: "eq", 0x102: "gt", 0x103: "gtu", 0x104: "lt", 0x105: "ltu" }[o], a, b); push("i", simple("bool")); return; }
+          case 0x10f: { const e = pop(), p = spare("i", 6); op(0x23, 0); load(e, "i"); i32(15); op(0x6a); i32(-16); op(0x71, 0x6b); tee(p); op(0x24, 0); get(p); i32(0); load(e, "i"); op(0xfc, 11, 0); get(p); push("i"); return; }
+          case 0x116: constrained = ft(classes.tokenType(m.plugin, c.arg)); return;
+          case 0x117: { const n = pop(), from = pop(), to = pop(); load(to); load(from); load(n, "i"); op(0xfc, 10, 0, 0); return; }
+          case 0x118: { const n = pop(), v2 = pop(), to = pop(); load(to); load(v2); load(n, "i"); op(0xfc, 11, 0); return; }
+          case 0xc3: return;
+          default: throw new Error("unknown instruction 0x" + o.toString(16));
+        }
+      }
+      function field(c, o) {
+        const r = classes.member(m.plugin, c.arg), e = o === 0x7d ? pop() : null, on = pop();
+        if (r.missing) { gone(r.missing); if (o !== 0x7d) pushConst("i", 0, { t: simple("object") }); return; }
+        const t = ft(r.owner), type = fill(fill(r.f.type, r.owner.args), owner.args, margs), struct = t.def && t.def.isStruct, pl = struct ? layout(t).offsets : classes.place(t).offsets;
+        if (r.f.static) { if (e) stack.push(e); return staticField(c, o + 3); }
+        const at2 = pl.get(r.f.name); if (at2 === undefined) throw new Error("no place for " + r.f.name);
+        if (on.k === "S") { // straight out of a struct
+          if (o !== 0x7b) throw new Error("address inside a value");
+          if (on.frame !== undefined) { if (kind(type) === "S") stack.push({ k: "S", t: type, frame: on.frame + at2, from: on.from, own: false }); else { get(fp); loadOp(type, on.frame + at2); push(kind(type), type); } } else { get(on.l); pushFrom(type, at2); }
+          if (stack[stack.length - 1].k === "S" && !on.from) stack[stack.length - 1] = settle(stack[stack.length - 1], stack.length - 1);
+          return;
+        }
+        if (!on.sure) nullCheck(on);
+        if (o === 0x7b) { load(on); pushFrom(type, at2); } else if (o === 0x7c) { load(on); if (at2) { i32(at2); op(0x6a); } push("i", world.of("ref", type)); stack[stack.length - 1].sure = true; } else if (kind(type) === "S") { const l = spare("i", 6); load(on); set(l); storeTo(l, at2, type, e); } else { load(on); load(e, kind(type)); storeOp(type, at2); }
+      }
+      function staticField(c, o) {
+        const r = classes.member(m.plugin, c.arg), e = o === 0x80 ? pop() : null;
+        if (r.missing) { gone(r.missing); if (o !== 0x80) pushConst("i", 0, { t: simple("object") }); return; }
+        const t = ft(r.owner), type = fill(fill(r.f.type, r.owner.args), owner.args, margs), d = t.def || world.defOf(t);
+        if (!d.game && r.f.flags & 0x100 && m.plugin.data.has(r.f.row)) { const p = dll.place(m.plugin.data.get(r.f.row)), a = link.data(dll.bytes.subarray(p, p + layout(type).size)); if (o === 0x7f) pushConst("i", a, { sure: true }); else if (o === 0x7e) { i32(a); pushFrom(type); } else throw new Error("writes to fixed data"); return; }
+        const at2 = classes.statics(t.def ? t : named(d)).offsets.get(r.f.name); if (at2 === undefined || at2 < 0) throw new Error("no place for " + r.f.name);
+        const own = d === m.owner && m.name === ".cctor"; if (d.hasCctor && !own) { firstRun(t); const k = ready(t); get(k); } else slot("class", t);
+        mem(0x28, KLASS.statics);
+        if (o === 0x7e) pushFrom(type, at2); else if (o === 0x7f) { i32(at2); op(0x6a); push("i", world.of("ref", type)); stack[stack.length - 1].sure = true; } else if (kind(type) === "S") { const l = spare("i", 6); set(l); storeTo(l, at2, type, e); } else { load(e, kind(type)); storeOp(type, at2); }
+      }
+      const handle = (name, fill) => { const l = spare("i", 9); if (fill) { fill(); set(l); } const e = pushStruct(named(world.byName.get("System.Runtime" + name + "Handle"))); if (fill) { get(fp); get(l); mem(0x36, e.frame); } return e; };
+      function token(c) { // typeof(...) and friends: a handle is a struct with one address in it
+        const table = c.arg >>> 24, r = table === 4 || table === 6 || table === 10 || table === 43 ? classes.member(m.plugin, c.arg) : null;
+        if (r && r.missing) { gone(r.missing); handle(r.f || table === 4 ? "Field" : "Method"); return; }
+        if (r && r.f) { if (!r.f.game && m.plugin.data.has(r.f.row)) pushConst("i", 0, { data: r.f }); else handle("Field", () => slot("field", { f: r.f, owner: ft(r.owner) })); return; }
+        if (r) { handle("Method", () => slot("method", { m: r.m, owner: ft(r.owner), margs: r.margs.map(ft) })); return; }
+        const t = ft(classes.tokenType(m.plugin, c.arg)); if (t.def && t.def.missing) { gone(t.def.name); handle("Type"); return; }
+        handle("Type", () => slot("type", t));
+      }
+
+      // =======================================================================
+      // jumps
+      // =======================================================================
+      const leaders = new Set([0]);
+      for (const c of code) {
+        const s = IL_SHAPE[c.op];
+        if (s === "br1" || s === "br4") { leaders.add(c.arg); leaders.add(c.next); } else if (s === "switch") { c.arg.forEach((x) => leaders.add(x)); leaders.add(c.next); } else if (c.op === 0x2a || c.op === 0x7a || c.op === 0xdc || c.op === 0x111 || c.op === 0x11a || c.op === 0x27) leaders.add(c.next);
+      }
+      // try blocks: each is one node in the code around it
+      const regions = [], top = { from: 0, to: codeSize, children: [], up: null }; regions.push(top);
+      const tries = [];
+      for (const x of clauses) {
+        for (const q of [x.from, x.to, x.hfrom, x.hto]) leaders.add(q);
+        if (x.kind === 1) leaders.add(x.extra);
+        let t = x.kind < 2 ? tries.find((q) => q.from === x.from && q.to === x.to && q.kinds === "catch") : null;
+        if (!t) { t = { from: x.from, to: x.to, kinds: x.kind < 2 ? "catch" : x.kind === 2 ? "finally" : "fault", handlers: [], body: { from: x.from, to: x.to, children: [] } }; tries.push(t); regions.push(t.body); t.body.of = t; }
+        const h = { from: x.kind === 1 ? x.extra : x.hfrom, start: x.hfrom, to: x.hto, children: [], of: t, type: x.kind === 0 ? x.extra : 0, filter: x.kind === 1 ? { from: x.extra, to: x.hfrom, children: [], of: t } : null };
+        if (h.filter) { regions.push(h.filter); h.from = x.hfrom; }
+        t.handlers.push(h); regions.push(h);
+      }
+      const inside = (r, o) => o >= r.from && o < r.to;
+      for (const t of tries) { // the smallest part that holds the whole try
+        const all = [t.body, ...t.handlers], list = regions.filter((r) => r.of !== t && inside(r, t.from) && t.to <= r.to && !(r.from === t.from && r.to === t.to && tries.indexOf(r.of) < tries.indexOf(t)));
+        t.up = list.sort((a, b) => (a.to - a.from) - (b.to - b.from) || tries.indexOf(a.of) - tries.indexOf(b.of))[0]; t.up.children.push(t);
+      }
+      const starts = [...leaders].filter((o) => o < codeSize).sort((a, b) => a - b), blocks = new Map();
+      const regionOf = (o) => regions.filter((r) => inside(r, o)).sort((a, b) => (a.to - a.from) - (b.to - b.from) || tries.indexOf(a.of) - tries.indexOf(b.of))[0];
+      starts.forEach((s, n) => { const end = n + 1 < starts.length ? starts[n + 1] : codeSize; if (!index.has(s)) throw new Error("jump into an instruction"); blocks.set(s, { at: s, end, region: regionOf(s) }); });
+      const nodeAt = (r, o) => r.children.find((t) => t.from === o) || blocks.get(o);
+      const exits = new Map(), exitId = (o) => { if (!exits.has(o)) exits.set(o, exits.size + 1); return exits.get(o); };
+      const exitLocal = clauses.length ? local("i") : 0;
+      const last = (b) => { let n = index.get(b.at); while (n + 1 < code.length && code[n].next < b.end) n++; return code[n]; };
+      // where a block can go to next (places in the code)
+      function targets(b) {
+        if (b.body) { const s = new Set(); const look = (r) => { for (const x of blocks.values()) if (x.region === r) { const c = last(x); if (c.op === 0xdd || c.op === 0xde) s.add(c.arg); } for (const t of r.children) for (const o of targets(t)) s.add(o); }; look(b.body); for (const h of b.handlers) { look(h); } for (const o of [...s]) if (inside(b.body, o) || b.handlers.some((h) => inside(h, o))) s.delete(o); return [...s]; }
+        const c = last(b), o = c.op;
+        if (o === 0x2b || o === 0x38) return [c.arg];
+        if (o === 0xdd || o === 0xde) return inside(b.region, c.arg) ? [c.arg] : [];
+        if ((o >= 0x2c && o <= 0x37) || (o >= 0x39 && o <= 0x44)) return [c.next, c.arg];
+        if (o === 0x45) return [...c.arg, c.next];
+        if (o === 0x2a || o === 0x7a || o === 0xdc || o === 0x111 || o === 0x11a) return [];
+        return [b.end];
+      }
+      const labels = []; // what each open WebAssembly block is for
+      const depth = (test) => { for (let n = labels.length - 1; n >= 0; n--) if (test(labels[n])) return labels.length - 1 - n; throw new Error("no place to jump to"); };
+      const open = (o, what, type = 0x40) => { op(o, type); labels.push(what); }, close = () => { op(0x0b); labels.pop(); };
+
+      function emitRegion(r, entry, first) {
+        const nodes = [], seen = new Map();
+        const visit = (o) => { // depth first, the order the code will have
+          const n = nodeAt(r, o); if (!n) throw new Error("jump to nowhere"); if (seen.has(n)) return; seen.set(n, true);
+          const next = targets(n).filter((x) => inside(r, x)); n.next = next.map((x) => nodeAt(r, x)); for (const x of [...next].reverse()) visit(x); nodes.unshift(n);
+        };
+        visit(entry);
+        nodes.forEach((n, k) => { n.order = k; n.before = []; n.loop = false; n.merge = false; n.kids = []; n.stackIn = undefined; });
+        for (const n of nodes) for (const x of n.next) x.before.push(n);
+        // which node always comes before which
+        nodes[0].above = nodes[0];
+        for (let n = 1; n < nodes.length; n++) nodes[n].above = null;
+        for (let again = true; again;) { again = false; for (let k = 1; k < nodes.length; k++) { let d = null; for (const p of nodes[k].before) if (p.above) { if (!d) d = p; else { let a = p, b = d; while (a !== b) { while (a.order > b.order) a = a.above; while (b.order > a.order) b = b.above; } d = a; } } if (nodes[k].above !== d) { nodes[k].above = d; again = true; } } }
+        const rules = (a, b) => { for (let x = b; ; x = x.above) { if (x === a) return true; if (x === nodes[0]) return false; } };
+        let wild = false;
+        for (const n of nodes) { let forward = 0; for (const p of n.before) if (p.order >= n.order) { n.loop = true; if (!rules(n, p)) wild = true; } else forward++; n.merge = forward > 1; }
+        for (const n of nodes) { const c = !n.body && last(n); if (c && c.op === 0x45) for (const x of n.next) if (x.order > n.order) x.merge = true; }
+        nodes[0].stackIn = first;
+        if (wild) return emitWild(r, nodes);
+        for (let n = 1; n < nodes.length; n++) nodes[n].above.kids.push(nodes[n]);
+
+        const tree = (n) => {
+          const later = n.kids.filter((k) => k.merge).sort((a, b) => b.order - a.order);
+          if (n.loop) open(0x03, { loop: n });
+          const nest = (k) => { if (k === later.length) { emitNode(r, n, go); return; } open(0x02, { block: later[k] }); nest(k + 1); close(); tree(later[k]); };
+          nest(0);
+          if (n.loop) { close(); op(0x00); }
+        };
+        const go = (from, o) => { // jump, or just write the next block here
+          const n = nodeAt(r, o); hand(n);
+          if (n.order <= from.order) { op(0x0c); leb(out, depth((l) => l.loop === n)); } else if (n.merge) { op(0x0c); leb(out, depth((l) => l.block === n)); } else tree(n);
+        };
+        tree(nodes[0]);
+      }
+      // the next block expects its values in fixed places
+      function hand(n) { // the stack at a jump
+        if (n.stackIn === undefined) { stack = stack.map((e, d) => settle(e, d)); n.stackIn = stack.slice(); } else if (stack.length) {
+          stack.forEach((e, d) => { const w = n.stackIn[d]; if (!w) return; if (e.k === "S") { settle(e, d); return; } const l = temp(d, w.k); if (e.l === l && e.k === w.k) return; load(e, w.k); set(l); });
+        }
+      }
+      function emitWild(r, nodes) { // any jumps at all: a loop with a switch inside
+        r.wild = true;
+        const pc = local("i"); nodes.sort((a, b) => a.from === undefined && b.from === undefined ? a.at - b.at : (a.at ?? a.from) - (b.at ?? b.from));
+        const first = nodes.findIndex((n) => n.order === 0); i32(first); set(pc);
+        open(0x03, { wild: r });
+        for (const n of [...nodes].reverse()) open(0x02, { wildBlock: n });
+        get(pc); op(0x0e); leb(out, nodes.length); nodes.forEach((n, k) => leb(out, k)); leb(out, 0);
+        nodes.forEach((n, k) => { close(); emitNode(r, n, (from, o) => { const to = nodeAt(r, o); hand(to); i32(nodes.indexOf(to)); set(pc); op(0x0c); leb(out, depth((l) => l.wild === r)); }, k); });
+        op(0x00); close(); op(0x00);
+      }
+
+      function emitNode(r, n, go) {
+        stack = (n.stackIn || []).slice();
+        if (n.body) return emitTry(r, n, go);
+        let k = index.get(n.at);
+        for (; k < code.length && code[k].at < n.end; k++) {
+          const c = code[k], o = c.op;
+          if (o === 0x2b || o === 0x38) { go(n, c.arg); return; }
+          if (o === 0xdd || o === 0xde) { stack = []; if (inside(r, c.arg)) { go(n, c.arg); return; } leave(r, c.arg); return; }
+          if ((o >= 0x2c && o <= 0x37) || (o >= 0x39 && o <= 0x44)) {
+            const q = o >= 0x39 ? o - 0x0d : o; // short and long jumps mean the same
+            const w = { 0x2c: "zero", 0x2d: "some", 0x2e: "eq", 0x2f: "ge", 0x30: "gt", 0x31: "le", 0x32: "lt", 0x33: "ne", 0x34: "geu", 0x35: "gtu", 0x36: "leu", 0x37: "ltu" }[q];
+            const b = w === "zero" || w === "some" ? null : pop(), a = pop(), t = spare("i", 1);
+            if (!b) { load(a); if (a.k === "j") op(0x50, 0x45); else if (a.k === "f" || a.k === "d") { op(a.k === "f" ? 0x43 : 0x44, ...new Array(a.k === "f" ? 4 : 8).fill(0), a.k === "f" ? 0x5c : 0x62); } if (w === "zero") op(0x45); } else compare(w, a, b);
+            if (stack.length) { set(t); const before = stack; stack = stack.map((e, d) => settle(e, d)); get(t); }
+            const keep = stack.slice();
+            open(0x04, { if: n }); go(n, c.arg); close(); stack = keep; go(n, c.next); return;
+          }
+          if (o === 0x45) {
+            const e = pop(); stack = stack.map((x, d) => settle(x, d)); const keep = stack.slice();
+            if (r.wild) { const v2 = spare("i", 1); load(e, "i"); set(v2); c.arg.forEach((x, q) => { get(v2); i32(q); op(0x46); open(0x04, {}); stack = keep.slice(); go(n, x); close(); }); stack = keep.slice(); go(n, c.next); return; }
+            for (const x of [...c.arg, c.next]) { stack = keep.slice(); hand(nodeAt(r, x)); }
+            load(e, "i"); op(0x0e); leb(out, c.arg.length); for (const x of [...c.arg, c.next]) { const to = nodeAt(r, x); leb(out, depthTo(n, to)); } return;
+          }
+          if (o === 0x2a) { giveBack(); return; }
+          if (o === 0x7a) { const e = pop(); nullCheck(e); load(e); i32(0); imp("raise"); op(0x00); return; }
+          if (o === 0x11a) { let h = r; while (h.caught === undefined) h = h.of.up; get(h.caught); imp("raiseAgain"); op(0x00); return; }
+          if (o === 0xdc) { op(0x0c); leb(out, depth((l) => l.done === r)); return; }
+          if (o === 0x111) { const e = pop(); load(e, "i"); set(r.answer); op(0x0c); leb(out, depth((l) => l.done === r)); return; }
+          instruction(c);
+        }
+        go(n, n.end);
+      }
+      const depthTo = (from, to) => (to.order <= from.order ? depth((l) => l.loop === to) : depth((l) => l.block === to));
+      function giveBack() {
+        if (returns.k !== "void") { const e = pop(), k = kind(returns); if (k === "S") { const one = single(returns); if (one) { address(e); loadOp(one); } else copyEntry(e, 0, 0, returns); } else load(e, k); }
+        get(fp); i32(FRAME); op(0x6a, 0x24, 0); op(0x0f);
+      }
+      // out of a try block, by way of everything that has to run on the way
+      function leave(r, o) { i32(exitId(o)); set(exitLocal); op(0x0c); leb(out, depth((l) => l.out === r.of)); }
+
+      function emitTry(r, t, go) {
+        const error = local("i"), saved = local("i"); stack = [];
+        i32(0); set(error);
+        open(0x02, { out: t });
+        open(0x06, { try: t }); // try
+        emitRegion(t.body, t.body.from, []);
+        op(0x19); // catch everything
+        get(fp); op(0x24, 0); imp("caught"); tee(error); op(0x45); open(0x04, {}); op(0x09); leb(out, 1); close(); // not an error of the game: pass it on
+        close();
+        if (t.kinds === "catch") {
+          for (const h of t.handlers) {
+            h.caught = error;
+            if (h.filter) {
+              h.filter.caught = error; h.filter.answer = spare("i", 30 + tries.indexOf(t)); open(0x02, { done: h.filter }); stack = []; emitRegion(h.filter, h.filter.from, [{ k: "i", l: error, t: simple("object") }]); close(); get(h.filter.answer);
+            } else { const type = ft(classes.tokenType(m.plugin, h.type)); if (type.def && type.def.missing) i32(0); else if (type.k === "object" || (type.def && type.def.fullName === "System.Exception")) i32(1); else { get(error); slot("class", type); call(helper("is")); } }
+            open(0x04, { if: h }); stack = []; emitRegion(h, h.start, [{ k: "i", l: error, t: simple("object"), sure: true }]); close();
+          }
+          get(error); imp("raiseAgain"); op(0x00);
+          close();
+        } else {
+          close();
+          const h = t.handlers[0]; get(exitLocal); set(saved);
+          if (t.kinds === "fault") { get(error); open(0x04, {}); }
+          open(0x02, { done: h }); stack = []; emitRegion(h, h.start, []); close();
+          if (t.kinds === "fault") close();
+          get(error); open(0x04, {}); get(error); imp("raiseAgain"); op(0x00); close();
+          get(saved); set(exitLocal);
+        }
+        const to = targets(t); stack = [];
+        to.forEach((o, n) => { const more = n + 1 < to.length; if (more) { get(exitLocal); i32(exitId(o)); op(0x46); open(0x04, {}); } stack = []; if (inside(r, o)) go(t, o); else { op(0x0c); leb(out, depth((l) => l.out === r.of)); } if (more) close(); });
+        if (!to.length) op(0x00);
+      }
+
+      const FRAME = 0x0fffffff; // stands for the size, which is known only at the end
+      emitRegion(top, 0, []);
+      op(0x00);
+
+      // --- now the beginning can be written
+      const bodyBytes = out.splice(0);
+      const size = (frame + 15) & ~15;
+      op(0x23, 0); i32(size); op(0x6b); tee(fp); op(0x24, 0);
+      if (cleared) clear(fp, 0, cleared);
+      for (const [a, l, t] of prologue) { get(fp); get(l); storeOp(t, a.frame); }
+      if (needed.size) { const list = link.list([...needed]); i32(list); mem(0x28, 0); op(0x45, 0x04, 0x40); i32(list); call(helper("prepare")); op(0x0b); }
+      if (m.name === ".ctor" && owner.def.hasCctor && !owner.def.isStruct && !(owner.def.flags & 0x100000)) { const a = link.slot("class", owner); i32(a); imp("init"); i32(a); mem(0x28, 0); const c = spare("i", 8); tee(c); mem(0x28, KLASS.ready); op(0x45, 0x04, 0x40); get(c); imp("initClass"); op(0x0b); }
+      // put the real size in place of FRAME (5 bytes in both cases)
+      const mark = []; mark.push(0x41); sleb(mark, FRAME); const real = [0x41]; for (let n = 0, x = size; n < mark.length - 1; n++) { real.push((x & 127) | (n < mark.length - 2 ? 128 : 0)); x >>= 7; }
+      for (let n = 0; n + mark.length <= bodyBytes.length; n++) if (bodyBytes[n] === 0x41 && mark.every((x, q) => bodyBytes[n + q] === x)) { for (let q = 0; q < real.length; q++) bodyBytes[n + q] = real[q]; n += real.length; }
+      const lead = [], groups = []; for (const k of wasmLocals) { const g = groups[groups.length - 1]; if (g && g[1] === k) g[0]++; else groups.push([1, k]); }
+      leb(lead, groups.length); for (const [n, k] of groups) { leb(lead, n); lead.push(WT[k]); }
+      const all = new Uint8Array(lead.length + out.length + bodyBytes.length + 1); all.set(lead); all.set(out, lead.length); all.set(bodyBytes, lead.length + out.length); all[all.length - 1] = 0x0b;
+      return all;
+    }
+
+    // --- delegates: a function in a variable
+    function delegateBody(f) {
+      const { m, params, returns } = f, b = [0], sret = travel(returns) === "S" ? 1 : 0, n = f.sig.length - 1; // all values, with the last one (the record)
+      const get = (l) => { b.push(0x20); leb(b, l); }, mem = (o, at) => { b.push(o, 0); leb(b, at); }, i32 = (v) => { b.push(0x41); sleb(b, v); };
+      const self = sret, pass = () => { for (let k = self + 1; k < n - 1; k++) get(k); };
+      if (m.name === "Invoke") {
+        if (sret) get(0); get(self); mem(0x28, DELEGATE.self); pass(); get(self); mem(0x28, DELEGATE.method); get(self); mem(0x28, DELEGATE.invoke); b.push(0x11); leb(b, T(f.sig)); b.push(0, 0x0b); return b;
+      }
+      if (m.name === ".ctor") { // (this, object, function's record)
+        const invoke = f.owner.def.methods.find((x) => x.name === "Invoke"), g = functionFor(invoke, f.owner), sr = travel(g.returns) === "S" ? 1 : 0, sig = g.sig, staticSig = sig.slice(0, 1 + sr) + sig.slice(2 + sr);
+        // a function without an object: leave the object out
+        const open = (g.open = g.open || addFunction(sig, g.name + " static", null)); if (!open.bytes) { const o = [0], go = (l) => { o.push(0x20); leb(o, l); }; if (sr) go(0); for (let k = sr + 1; k < sig.length - 1; k++) go(k); go(sr); o.push(0x28, 0); leb(o, DELEGATE.code); o.push(0x11); leb(o, T(staticSig)); o.push(0, 0x0b); open.bytes = o; }
+        // several functions in one: call them all
+        const many = (g.many = g.many || addFunction(sig, g.name + " many", null));
+        if (!many.bytes) {
+          const o = [], rk = sig[0], base = sig.length - 1, go = (l) => { o.push(0x20); leb(o, l); }, st = (l) => { o.push(0x21); leb(o, l); }, mm = (q, at) => { o.push(q, 0); leb(o, at); };
+          o.push(rk === "v" ? 1 : 2, 3, 0x7f); if (rk !== "v") o.push(1, WT[rk]); // list, place, one of them, result
+          go(sr); mm(0x28, DELEGATE.list); st(base); o.push(0x02, 0x40, 0x03, 0x40); go(base + 1); go(base); mm(0x28, ARRAY.length); o.push(0x4f, 0x0d, 1);
+          go(base); go(base + 1); o.push(0x41, 2, 0x74, 0x6a); mm(0x28, ARRAY.data); st(base + 2); if (sr) go(0); go(base + 2); mm(0x28, DELEGATE.self); for (let k = sr + 1; k < sig.length - 2; k++) go(k); go(base + 2); mm(0x28, DELEGATE.method); go(base + 2); mm(0x28, DELEGATE.invoke); o.push(0x11); leb(o, T(sig)); o.push(0); if (rk !== "v") st(base + 3);
+          go(base + 1); o.push(0x41, 1, 0x6a); st(base + 1); o.push(0x0c, 0, 0x0b, 0x0b); if (rk !== "v") go(base + 3); o.push(0x0b); many.bytes = o;
+        }
+        return delegateMaker(invoke.params.length, tabled(open), tabled(many));
+      }
+      return failing(f, "A plugin wants to run something in the background: " + f.name);
+    }
+    function delegateMaker(wanted, open, many) { // (this, object, function's record)
+      const b = [0], get = (l) => { b.push(0x20); leb(b, l); }, mem = (o, at) => { b.push(o, 0); leb(b, at); }, i32 = (v) => { b.push(0x41); sleb(b, v); };
+      get(0); get(2); mem(0x28, INFO.virtual); mem(0x36, DELEGATE.code); get(0); get(2); mem(0x36, DELEGATE.method); get(0); get(1); mem(0x36, DELEGATE.target); get(0); i32(many); mem(0x36, DELEGATE.multicast);
+      get(2); mem(0x2f, INFO.flags); i32(16); b.push(0x71, 0x04, 0x40); // static
+      get(2); mem(0x2d, INFO.params); i32(wanted); b.push(0x46, 0x04, 0x40); get(0); i32(open); mem(0x36, DELEGATE.invoke); get(0); get(0); mem(0x36, DELEGATE.self); b.push(0x0f, 0x0b, 0x0b);
+      get(0); get(2); mem(0x28, INFO.virtual); mem(0x36, DELEGATE.invoke); get(0); get(1); mem(0x36, DELEGATE.self); b.push(0x0b);
+      return b;
+    }
+
+    // --- so the game can call a function without knowing its shape: everything by address
+    const invokers = new Map();
+    function invokerFor(f) {
+      const form = (t) => { if (!isValue(t)) return "o"; const p = kind(t) === "S" ? single(t) : plain(t); return p ? p.k : "S"; };
+      const key = (f.m.static ? "s" : "i") + f.params.map(form).join() + ">" + (f.returns.k === "void" ? "v" : form(f.returns));
+      if (invokers.has(key)) return invokers.get(key);
+      const b = [], get = (l) => { b.push(0x20); leb(b, l); }, mem = (o, at) => { b.push(o, 0); leb(b, at); }, back = f.returns.k === "void" ? "v" : form(f.returns), rk = f.sig[0];
+      if (rk === "v") b.push(0); else b.push(1, 1, WT[rk]);
+      if (back === "S") get(4);
+      if (!f.m.static) get(2);
+      f.params.forEach((t, n) => { const k = form(t); get(3); mem(0x28, n * 4); if (k !== "o" && k !== "S") mem({ bool: 0x2d, u1: 0x2d, i1: 0x2c, char: 0x2f, u2: 0x2f, i2: 0x2e, i8: 0x29, u8: 0x29, r4: 0x2a, r8: 0x2b }[k] || 0x28, 0); });
+      get(1); get(0); b.push(0x11); leb(b, T(f.sig)); b.push(0);
+      if (rk !== "v") { b.push(0x21, 5); get(4); get(5); mem({ bool: 0x3a, u1: 0x3a, i1: 0x3a, char: 0x3b, u2: 0x3b, i2: 0x3b, i8: 0x37, u8: 0x37, r4: 0x38, r8: 0x39 }[back] || 0x36, 0); }
+      b.push(0x0b);
+      const g = addFunction("viiiii", "invoker " + key, null); g.bytes = b; invokers.set(key, g); return g;
+    }
+    // the same function of a struct, called on the struct in its box
+    function unboxed(f) {
+      if (f.unboxed) return f.unboxed;
+      const b = [0], sr = travel(f.returns) === "S" ? 1 : 0; for (let k = 0; k < f.sig.length - 1; k++) { b.push(0x20); leb(b, k); if (k === sr) b.push(0x41, 8, 0x6a); } b.push(0x10); leb(b, f.index); b.push(0x0b);
+      const g = addFunction(f.sig, f.name + " boxed", null); g.bytes = b; return (f.unboxed = g);
+    }
+
+    // What the game asks a part's plugin while it loads: texts for the editor, extra mass and cost.
+    // An error in there would stop the whole game from loading.
+    const ASKED = { GetInfo: "iii", GetModuleTitle: "iii", GetPrimaryField: "iii", GetModuleMass: "fifii", GetModuleCost: "fifii" };
+    function guarded(f) {
+      const m = f.m; if (!m.virtual || m.static || m.owner.isStruct || ASKED[m.name] !== f.sig || (f.sig === "iii" && m.returns.k !== "string")) return f;
+      if (f.guarded) return f.guarded;
+      const b = [0, 0x41], g = addFunction(f.sig, f.name + " guarded", null); sleb(b, tabled(f)); for (let k = 0; k < f.sig.length - 1; k++) b.push(0x20, k); b.push(0x10); leb(b, f.sig === "iii" ? IMPORT.safeText : IMPORT.safeNumber); b.push(0x0b);
+      g.bytes = b; return (f.guarded = g);
+    }
+
+    // --- the finished module
+    function build(tableFrom, placed, withNames) {
+      const sections = [], section = (id, bytes) => { const h = [id]; leb(h, bytes.length); sections.push(Uint8Array.from(h), bytes); };
+      const text = (s) => { const u = new TextEncoder().encode(s), o = []; leb(o, u.length); for (const x of u) o.push(x); return o; };
+      for (const f of functions) T(f.sig); for (const [, s] of IMPORTS) T(s);
+      { const o = []; leb(o, types.length); for (const s of types) { o.push(0x60); leb(o, s.length - 1); for (const c of s.slice(1)) o.push(WT[c]); if (s[0] === "v") o.push(0); else o.push(1, WT[s[0]]); } section(1, Uint8Array.from(o)); }
+      { const o = []; leb(o, IMPORTS.length + 3); for (const [n, s] of IMPORTS) { o.push(...text("g"), ...text(n), 0); leb(o, T(s)); } o.push(...text("g"), ...text("memory"), 2, 0); leb(o, 1); o.push(...text("g"), ...text("table"), 1, 0x70, 0); leb(o, 1); o.push(...text("g"), ...text("sp"), 3, 0x7f, 1); section(2, Uint8Array.from(o)); }
+      { const o = []; leb(o, functions.length); for (const f of functions) leb(o, T(f.sig)); section(3, Uint8Array.from(o)); }
+      { const o = [1, 0, 0x41]; sleb(o, tableFrom); o.push(0x0b); leb(o, placed.length); for (const f of placed) leb(o, f.index); section(9, Uint8Array.from(o)); }
+      {
+        const parts = []; let size = 0; const c = []; leb(c, functions.length); parts.push(Uint8Array.from(c)); size += c.length;
+        for (const f of functions) { const h = []; leb(h, f.bytes.length); parts.push(Uint8Array.from(h), f.bytes instanceof Uint8Array ? f.bytes : Uint8Array.from(f.bytes)); size += h.length + f.bytes.length; }
+        const all = new Uint8Array(size); let p = 0; for (const x of parts) { all.set(x, p); p += x.length; } section(10, all);
+      }
+      if (withNames) { const o = text("name"), n = []; leb(n, functions.length); for (const f of functions) { leb(n, f.index); n.push(...text(f.name.slice(0, 120))); } o.push(1); leb(o, n.length); for (const x of n) o.push(x); section(0, Uint8Array.from(o)); }
+      const total = 8 + sections.reduce((s, x) => s + x.length, 0), all = new Uint8Array(total); all.set([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]); let p = 8; for (const x of sections) { all.set(x, p); p += x.length; }
+      return all;
+    }
+    return { compileAll, functionFor, invokerFor, unboxed, guarded, tabled, build, functions, notes, IMPORTS, kind };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Linking: the plugins become part of the game
+  //
+  // The game's own tables get new rows at the end: classes, functions, fields,
+  // texts, attributes and the types they use. When the game then starts, it finds
+  // the plugins' classes as if they had been there when it was built. That is
+  // why reflection, "save this field", coroutines and so on simply work.
+  //
+  // "machine" gives access to the game's memory: alloc(bytes) and bytes().
+  // ---------------------------------------------------------------------------
+  function Rows(size = 4096) {
+    let a = new Uint8Array(size), v = new DataView(a.buffer), n = 0;
+    const fit = (k) => { if (n + k > a.length) { const b = new Uint8Array(Math.max(a.length * 2, n + k)); b.set(a); a = b; v = new DataView(a.buffer); } };
+    return {
+      get length() { return n; },
+      u8(x) { fit(1); a[n++] = x; }, u16(x) { fit(2); v.setUint16(n, x, true); n += 2; },
+      i32(...xs) { fit(xs.length * 4); for (const x of xs) { v.setInt32(n, x, true); n += 4; } },
+      add(bytes) { fit(bytes.length); a.set(bytes, n); n += bytes.length; },
+      // small numbers take less room in the game's tables
+      small(x) { x >>>= 0; if (x < 0x80) this.u8(x); else if (x < 0x4000) { this.u8(0x80 | (x >> 8)); this.u8(x & 255); } else if (x < 0x20000000) { this.u8(0xc0 | (x >>> 24)); this.u8((x >>> 16) & 255); this.u8((x >>> 8) & 255); this.u8(x & 255); } else if (x === 0xfffffffe) this.u8(0xfe); else if (x === 0xffffffff) this.u8(0xff); else { this.u8(0xf0); this.i32(x); } },
+      smallSigned(x) { this.small(x === -2147483648 ? 0xffffffff : x < 0 ? ((-(x + 1)) << 1) | 1 : x << 1); },
+      bytes() { return a.subarray(0, n); },
+    };
+  }
+
+  function Linker(world, files, machine, options = {}) {
+    const { section, metaReg, codeReg, named, isValue, isStruct, open } = world, utf8 = new TextEncoder();
+    const classes = PluginClasses(world, files), { plugins } = classes;
+    const mem = () => { const b = machine.bytes(); return new DataView(b.buffer, b.byteOffset, b.byteLength); };
+    const put = (at, ...xs) => { const v = mem(); xs.forEach((x, n) => v.setInt32(at + n * 4, x, true)); return at; };
+
+    // pieces of the game's memory, taken in large blocks
+    let block = 0, left = 0;
+    const alloc = (size, align = 4) => { const skip = (align - (block % align)) % align; if (left < size + skip) { const n = Math.max(size + 16, 1 << 20); block = (machine.alloc(n) + 15) & ~15; left = n - 16; machine.bytes().fill(0, block, block + left); return alloc(size, align); } const at = block + skip; block += size + skip; left -= size + skip; return at; };
+
+    // --- new rows
+    const extra = Object.fromEntries(Object.keys(SECTION).map((n) => [n, Rows(n === "strings" || n === "types" ? 65536 : 4096)]));
+    const strings = new Map();
+    const str = (s) => { if (!strings.has(s)) { strings.set(s, section.strings.size + extra.strings.length); extra.strings.add(utf8.encode(s)); extra.strings.u8(0); } return strings.get(s); };
+    let nextParam = section.genericParams.rows, nextOwner = section.genericOwners.rows;
+    for (const p of plugins) for (const d of p.defs) { if (d.genericCount) { d.owner = nextOwner++; d.firstParam = nextParam; nextParam += d.genericCount; } for (const m of d.methods) if (m.genericCount) { m.ownerRow = nextOwner++; m.firstParam = nextParam; nextParam += m.genericCount; } }
+
+    // --- types, as the game writes them down
+    const typeRows = new Map(), newTypes = [], newInsts = [], newClasses = [], newSpecs = [], specRows = new Map(), instRows = new Map(), classRows = new Map();
+    for (let i = 0; i < metaReg.instCount; i++) { const at = world.mem.getUint32(metaReg.insts + i * 4, true), key = world.instFrom(at).map((t) => t.id).join(); if (!instRows.has(key)) instRows.set(key, { i, at }); }
+    for (let i = 0; i < metaReg.classCount; i++) { const at = world.mem.getUint32(metaReg.classes + i * 4, true), g = world.typeFrom(world.mem.getUint32(at, true)), inst = world.mem.getUint32(at + 4, true), key = (g.def || world.defOf(g)).id + "<" + world.instFrom(inst).map((t) => t.id).join(); if (!classRows.has(key)) classRows.set(key, at); }
+    const where = (t, c) => (open(t) ? "@" + (c.def ? c.def.id : "") + (c.method ? "." + c.method.i : "") : "");
+    const CODE = Object.fromEntries(Object.entries(SIMPLE).map(([n, k]) => [k, +n]));
+    // the address of the record of a type
+    function typeRow(t, c = {}, attrs = 0) {
+      if (t.def && t.def.missing) t = world.simple("object");
+      const key = t.id + where(t, c) + ":" + attrs;
+      if (typeRows.has(key)) return typeRows.get(key);
+      const at = alloc(8), v = { at, i: metaReg.typeCount + newTypes.length };
+      typeRows.set(key, v); newTypes.push(at);
+      let data = 0, code = 0, bits = 0, x = t;
+      if (x.k === "ref") { bits |= 0x20; x = x.of; if (x.def && x.def.missing) x = world.simple("object"); }
+      if (x.k !== "void" && isValue(x)) bits |= 0x80;
+      if (x.k === "named" && x.args.length) {
+        code = 0x15; const g = (x.def.id) + "<" + x.args.map((a) => a.id).join(), gk = g + where(x, c);
+        if (!classRows.has(gk)) { const inst = instRow(x.args, c), base = typeRow(named(x.def)), r = alloc(16); put(r, base.at, inst.at, 0, 0); classRows.set(gk, r); newClasses.push(r); }
+        data = classRows.get(gk);
+      } else if (x.k === "named") { code = x.def.isStruct ? 0x11 : 0x12; data = x.def.i; } else if (x.k === "list") { code = 0x1d; data = typeRow(x.of, c).at; } else if (x.k === "ptr") { code = 0x0f; data = typeRow(x.of, c).at; } else if (x.k === "array") { code = 0x14; data = alloc(16); put(data, typeRow(x.of, c).at, x.rank, 0, 0); } else if (x.k === "var" || x.k === "mvar") {
+        code = x.k === "var" ? 0x13 : 0x1e; const o = x.k === "var" ? c.def : c.method; if (!o || o.firstParam === undefined) throw new Error("placeholder without an owner"); data = o.firstParam + x.n;
+      } else if (x.k === "fn") code = 0x18; else { code = CODE[x.k]; data = world.simpleDef(x.k).i; }
+      const w = mem(); w.setUint32(at, data, true); w.setUint16(at + 4, attrs, true); w.setUint8(at + 6, code); w.setUint8(at + 7, bits);
+      return v;
+    }
+    function instRow(list, c = {}) {
+      const key = list.map((t) => t.id).join() + (list.some(open) ? where(list.find(open), c) : "");
+      if (!instRows.has(key)) { const args = list.map((t) => typeRow(t, c).at), argv = alloc(4 * list.length), at = alloc(8); put(argv, ...args); put(at, list.length, argv); instRows.set(key, { i: metaReg.instCount + newInsts.length, at }); newInsts.push(at); }
+      return instRows.get(key);
+    }
+    function specRow(m, cargs, margs, c = {}) {
+      const a = cargs.length ? instRow(cargs, c).i : -1, b = margs.length ? instRow(margs, c).i : -1, key = m.i + ":" + a + ":" + b;
+      if (!specRows.has(key)) { specRows.set(key, metaReg.specCount + newSpecs.length); newSpecs.push([m.i, a, b]); }
+      return specRows.get(key);
+    }
+
+    // --- places that the game fills in when they are first needed
+    const roomForSlots = 4096 + files.reduce((s, f) => s + (f.dll.bytes.length >> 3), 0), slotsAt = machine.alloc(roomForSlots * 4 + 16), slots = new Map(), texts = new Map();
+    let slotCount = 0; const slotNames = []; // (names only for tests)
+    const encode = (kind, i) => ((kind << 29) | (i << 1) | 1) | 0;
+    function slot(what, x) {
+      let value;
+      if (what === "text") { if (!texts.has(x)) { const u = utf8.encode(x); texts.set(x, section.literals.rows + texts.size); extra.literals.i32(u.length, section.literalData.size + extra.literalData.length); extra.literalData.add(u); } value = encode(5, texts.get(x)); } else if (what === "class") value = encode(1, typeRow(x).i); else if (what === "type") value = encode(2, typeRow(x).i); else if (what === "field") { extra.fieldRefs.i32(typeRow(x.owner).i, x.f.i - firstFieldOf(x.f)); value = encode(4, section.fieldRefs.rows + extra.fieldRefs.length / 8 - 1); } else {
+        const cargs = (x.owner && x.owner.args) || [];
+        value = cargs.length || x.margs.length ? encode(6, specRow(x.m, cargs, x.margs)) : encode(3, x.m.i);
+      }
+      if (slots.has(value)) return slots.get(value);
+      if (slotCount >= roomForSlots) throw new Error("too many things in one plugin");
+      const at = slotsAt + slotCount++ * 4; put(at, value); slots.set(value, at);
+      if (options.debug) slotNames.push([at, what, x]);
+      return at;
+    }
+    const firstFieldOf = (f) => (f.owner.game ? world.md.getInt32(f.owner.p + 32, true) : f.owner.fields[0].i);
+    const data = (bytes) => { const at = alloc(bytes.length, 8); machine.bytes().set(bytes, at); return at; };
+    const list = (addresses) => { const at = alloc(8 + addresses.length * 4); put(at, 0, addresses.length, ...addresses); return at; };
+
+    // --- the code
+    const placed = [], generic = [];
+    const compiler = Compiler(world, classes, { slot, data, list, debug: options.debug, tablePlace: (f) => { placed.push(f); return machine.table + placed.length - 1; }, genericFunction: (f) => generic.push(f) });
+    // Every function needs its place in the class before code can call it.
+    for (const p of plugins) for (const d of p.defs) if (!d.broken) classes.vtable(named(d, Array.from({ length: d.genericCount }, (_, n) => world.holder("var", n))));
+    compiler.compileAll();
+    // what the game needs to be told about each plugin
+    const versionOf = (p) => { // from [assembly: KSPAssembly("name", 1, 2)], or else from the file itself
+      const t = p.dll.t("CustomAttribute"), a = p.dll.t("Assembly"), v = a.rows ? [a.major(1), a.minor(1), a.build(1)] : [0, 0, 0];
+      for (let r = 1; r <= t.rows; r++) { if (t.parent(r) !== 0x20000001) continue; const ref = classes.member(p, t.type(r)); if (!ref || !ref.m || ref.m.owner.fullName !== "KSPAssembly") continue; const b = p.dll.blob(t.value(r)), d = new DataView(b.buffer, b.byteOffset), at = 3 + b[2]; return [0, 1, 2].map((n) => (n + 2 < ref.m.params.length + 1 && at + n * 4 + 4 <= b.length - 2 ? d.getInt32(at + n * 4, true) : 0)); }
+      return v;
+    };
+    const location = (p) => { // as on a desktop: the folder, and the whole path of the file
+      const file = p.file.replace(/\\/g, "/").replace(/^\/?(GameData\/)?/i, "");
+      return { url: slot("text", file.replace(/\/?[^/]*$/, "")), path: slot("text", "/GameData/" + file) };
+    };
+    const registered = plugins.map((p) => ({ name: p.name, version: p.extra ? [4, 2, 3] : versionOf(p), any: slot("class", named(p.defs[0])), title: slot("text", p.name), nothing: slot("text", ""), ...location(p) }));
+
+    // --- attributes, like [KSPField(isPersistant = true)]
+    function attributes(p) {
+      const t = p.dll.t("CustomAttribute"), groups = new Map();
+      for (let r = 1; r <= t.rows; r++) { const k = t.parent(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+      const rows = [];
+      for (const [token, list2] of groups) {
+        const made = [];
+        for (const r of list2) {
+          try { const a = attribute(p, classes.member(p, t.type(r)), p.dll.blob(t.value(r))); if (a) made.push(a); } catch (err) { if (options.debug) options.debug("attribute of " + p.name, err); }
+        }
+        if (made.length) rows.push([token, made]);
+      }
+      rows.sort((a, b) => a[0] - b[0]);
+      const from = section.attributeRanges.rows + extra.attributeRanges.length / 8;
+      for (const [token, made] of rows) {
+        extra.attributeRanges.i32(token, section.attributeData.size + extra.attributeData.length);
+        extra.attributeData.small(made.length); for (const a of made) extra.attributeData.i32(a.ctor); for (const a of made) extra.attributeData.add(a.bytes);
+      }
+      extra.attributeRanges.i32(0x20000000, section.attributeData.size + extra.attributeData.length); // where the last one ends
+      return [from, rows.length];
+    }
+    const SKIP = /^System\.(Runtime\.(CompilerServices|InteropServices|Versioning)|Diagnostics|Security|ComponentModel)\./;
+    function attribute(p, ref, blob) {
+      if (!ref || ref.missing || !ref.m) return null;
+      const d = ref.m.owner; if (SKIP.test(d.fullName) || d.broken) return null;
+      const v = new DataView(blob.buffer, blob.byteOffset, blob.byteLength), out = Rows(64); let at = 2;
+      const size = () => { const b = blob[at]; if (b < 128) { at++; return b; } if (b < 192) { at += 2; return ((b & 63) << 8) | blob[at - 1]; } at += 4; return ((b & 31) << 24) | (blob[at - 3] << 16) | (blob[at - 2] << 8) | blob[at - 1]; };
+      const text = () => { if (blob[at] === 255) { at++; return null; } const n = size(); at += n; return new TextDecoder().decode(blob.subarray(at - n, at)); };
+      const byName = (s) => { const [full, asm] = s.split(/,\s*/), n = full.replace(/\+/g, "/"); for (const q of asm ? plugins.filter((x) => x.name === asm) : [p]) if (q.byName.has(n)) return named(q.byName.get(n)); for (const q of [p, ...plugins]) if (q.byName.has(n)) return named(q.byName.get(n)); const g = world.byName.get(n); if (!g) throw new Error("unknown type " + s); return named(g); };
+      const readType = () => { const c = blob[at++]; if (c === 0x1d) return world.of("list", readType()); if (c === 0x50) return { k: "systemtype" }; if (c === 0x51) return world.simple("object"); if (c === 0x55) return byName(text()); return world.simple(SIMPLE[c]); };
+      const tag = (t) => { if (t.k === "named" && t.def.isEnum) { out.u8(0x55); out.smallSigned(typeRow(t).i); } else if (t.k === "systemtype") out.u8(0xff); else if (t.k === "list") out.u8(0x1d); else out.u8(CODE[t.k]); };
+      const value = (t, tagged) => {
+        if (t.k === "named" && t.def.fullName === "System.Type") t = { k: "systemtype" };
+        if (t.k === "object") { value(readType(), true); return; }
+        if (tagged) tag(t);
+        const e = t.k === "named" && t.def.isEnum ? world.plain(t) : t;
+        if (t.k === "list") { const n = v.getInt32(at, true); at += 4; if (n === -1) { out.smallSigned(-1); return; } out.smallSigned(n); let of = t.of; if (of.k === "named" && of.def.fullName === "System.Type") of = { k: "systemtype" }; if (of.k === "object") { tag(of); out.u8(1); for (let n2 = 0; n2 < n; n2++) value(of, true); } else { tag(of); out.u8(0); for (let n2 = 0; n2 < n; n2++) value(of, false); } return; }
+        switch (e.k) {
+          case "string": { const s = text(); if (s === null) out.smallSigned(-1); else { const u = utf8.encode(s); out.smallSigned(u.length); out.add(u); } return; }
+          case "systemtype": { const s = text(); out.smallSigned(s === null ? -1 : typeRow(byName(s)).i); return; }
+          case "bool": case "u1": case "i1": out.u8(blob[at++]); return;
+          case "char": case "i2": case "u2": out.u16(v.getUint16(at, true)); at += 2; return;
+          case "i4": out.smallSigned(v.getInt32(at, true)); at += 4; return;
+          case "u4": out.small(v.getUint32(at, true)); at += 4; return;
+          case "i8": case "u8": case "r8": out.add(blob.subarray(at, at + 8)); at += 8; return;
+          case "r4": out.add(blob.subarray(at, at + 4)); at += 4; return;
+          default: throw new Error("unknown attribute value " + e.k);
+        }
+      };
+      const params = ref.m.params, fixed = Rows(64);
+      params.forEach((t) => value(t, true)); fixed.add(out.bytes());
+      const after = out.length, count = v.getUint16(at, true); at += 2; const fields = [], props = [];
+      for (let n = 0; n < count; n++) {
+        const isField = blob[at++] === 0x53, t = readType(), name = text(), from = out.length; value(t, true); const bytes = out.bytes().slice(from);
+        let home = null; for (const c of classes.chain(named(d))) { const q = c.def || world.defOf(c), all = isField ? q.fields : propertiesOf(q), i = all.findIndex((x) => x.name === name); if (i >= 0) { home = [q, i]; break; } }
+        if (!home) continue; // the game forgot this setting
+        const w = Rows(64); w.add(bytes); if (home[0] === d) w.smallSigned(home[1]); else { w.smallSigned(-(home[1] + 1)); w.small(home[0].i); } (isField ? fields : props).push(w.bytes());
+      }
+      const done = Rows(64); done.small(params.length); done.small(fields.length); done.small(props.length); done.add(fixed.bytes().subarray(0, after)); for (const x of [...fields, ...props]) done.add(x);
+      return { ctor: ref.m.i, bytes: done.bytes() };
+    }
+    const propertiesOf = (d) => (d.game ? Array.from({ length: world.md.getUint16(d.p + 66, true) }, (_, n) => ({ name: world.string(world.md.getInt32(world.row("properties", world.md.getInt32(d.p + 44, true) + n), true)) })) : d.properties);
+
+    // --- the rows of every class
+    const PLACEHOLDERS = (d) => Array.from({ length: d.genericCount }, (_, n) => world.holder("var", n));
+    const self = (d) => named(d, PLACEHOLDERS(d));
+    let paramRow = section.params.rows, propertyRow = section.properties.rows, eventRow = section.events.rows, nestedRow = section.nested.rows, faceRow = section.interfaces.rows, tableRow = section.vtables.rows, offsetRow = section.interfaceOffsets.rows;
+    const fieldOffsets = [], sizes = [], defaults = [], paramDefaults = [], modules = [];
+    const finalizer = world.simpleDef("object").methods.find((m) => m.name === "Finalize");
+    plugins.forEach((p, pn) => {
+      const { dll } = p, params = dll.t("Param"), gp = dll.t("GenericParam"), imageRow = section.images.rows + pn, firstType = p.defs[0].i, paramAt = new Map();
+      for (const d of p.defs) {
+        const ok = !d.broken, t = self(d), c = { def: d }, table = ok && !d.isInterface ? classes.vtable(t) : { entries: [], faces: [] }, place = ok && d.parent ? classes.place(t) : { size: 8, offsets: new Map() }, still = classes.statics(d.genericCount ? t : named(d));
+        const methods = ok ? d.methods : [], byval = typeRow(named(d)).i, hasFinalizer = table.entries[1] && table.entries[1].m !== finalizer;
+        const w = extra.types;
+        w.i32(str(d.name), str(d.space), byval, d.outer ? typeRow(named(d.outer)).i : -1, d.parent ? typeRow(ok ? d.parent : world.simple("object"), c).i : -1, d.isEnum ? typeRow(d.under).i : byval, d.genericCount ? d.owner : -1, d.flags,
+          d.fields.length ? d.fields[0].i : -1, methods.length ? methods[0].i : -1, d.events.length && ok ? eventRow : -1, d.properties.length && ok ? propertyRow : -1, d.inner.length ? nestedRow : -1, ok && d.interfaces.length ? faceRow : -1, table.entries.length ? tableRow : -1, table.faces.length ? offsetRow : -1);
+        w.u16(methods.length); w.u16(ok ? d.properties.length : 0); w.u16(d.fields.length); w.u16(ok ? d.events.length : 0); w.u16(d.inner.length); w.u16(table.entries.length); w.u16(ok ? d.interfaces.length : 0); w.u16(table.faces.length);
+        w.i32((d.isStruct ? 1 : 0) | (d.isEnum ? 2 : 0) | (hasFinalizer ? 4 : 0) | (ok && d.hasCctor ? 8 : 0) | (d.pack ? 0 : 1 << 10) | (d.minSize ? 0 : 1 << 11), d.token);
+        for (const f of d.fields) { let type; try { type = typeRow(f.type, c, f.flags).i; } catch { type = typeRow(world.simple("object"), {}, f.flags).i; } extra.fields.i32(str(f.name), type, 0x4000000 | f.row); }
+        for (const m of d.methods) {
+          const mc = { def: d, method: m.genericCount ? m : null }, [pf] = dll.range(6, "params", m.row, 8), names = new Map(), [, pe] = dll.range(6, "params", m.row, 8);
+          for (let r = pf; r < pe; r++) { names.set(params.order(r), r); if (params.order(r)) paramAt.set(r, paramRow + params.order(r) - 1); }
+          extra.methods.i32(str(m.name), d.i, typeRow(m.returns, mc).i, 0x8000000, m.params.length ? paramRow : -1, m.genericCount ? m.ownerRow : -1, m.token); extra.methods.u16(m.flags); extra.methods.u16(m.iflags); extra.methods.u16(m.slot); extra.methods.u16(m.params.length);
+          m.params.forEach((q, n) => { const r = names.get(n + 1); extra.params.i32(str(r ? params.name(r) : "p" + n), 0x8000000 | (r || 0), typeRow(q, mc, r ? params.flags(r) : 0).i); paramRow++; });
+        }
+        if (ok) for (const q of d.properties) { const t2 = dll.t("Property"); extra.properties.i32(str(q.name), q.get ? q.get.i - d.methods[0].i : -1, q.set ? q.set.i - d.methods[0].i : -1, t2.flags(q.row), 0x17000000 | q.row); propertyRow++; }
+        if (ok) for (const q of d.events) { const t2 = dll.t("Event"); extra.events.i32(str(q.name), typeRow(classes.tokenType(p, t2.type(q.row)), c).i, q.get ? q.get.i - d.methods[0].i : -1, q.set ? q.set.i - d.methods[0].i : -1, -1, 0x14000000 | q.row); eventRow++; }
+        for (const q of d.inner) { extra.nested.i32(q.i); nestedRow++; }
+        if (ok) for (const q of d.interfaces) { extra.interfaces.i32(typeRow(q, c).i); faceRow++; }
+        for (const e of table.entries) { let code = 0; if (e) { const a = e.owner && e.owner.args && e.owner.args.length && e.owner !== t ? e.owner.args : []; code = e.m.abstract ? 0 : a.length ? encode(6, specRow(e.m, a, [], c)) : encode(3, e.m.i); } extra.vtables.i32(code); tableRow++; }
+        for (const [face, at] of table.faces) { extra.interfaceOffsets.i32(typeRow(face, c).i, at); offsetRow++; }
+        // sizes: only for classes without placeholders, the game works out the others itself
+        if (d.fields.length) { const at = alloc(4 * d.fields.length); put(at, ...d.fields.map((f) => (d.genericCount ? 0 : f.static ? still.offsets.get(f.name) ?? 0 : place.offsets.get(f.name) ?? 0))); fieldOffsets.push(at); } else fieldOffsets.push(0);
+        sizes.push(put(alloc(16), d.genericCount || d.isInterface || d.row === 1 ? 0 : place.size, d.isStruct && !d.genericCount ? place.size - 8 : -1, d.genericCount ? 0 : still.size, 0));
+        // placeholders
+        const owners = [[d, d.genericRows, d.owner, d.i, 0], ...d.methods.filter((m) => m.genericCount).map((m) => [m, m.genericRows, m.ownerRow, m.i, 1])];
+        for (const [o, rows, , index, isMethod] of owners) { if (!rows.length) continue; extra.genericOwners.i32(index, rows.length, isMethod, o.firstParam); rows.forEach((r, n) => { extra.genericParams.i32(isMethod ? o.ownerRow : o.owner, str(gp.name(r))); extra.genericParams.u16(0); extra.genericParams.u16(0); extra.genericParams.u16(n); extra.genericParams.u16(gp.flags(r)); }); }
+      }
+      // fixed values: const fields, enum members, optional parameters
+      const k = dll.t("Constant");
+      for (let r = 1; r <= k.rows; r++) {
+        const parent = k.parent(r), row = parent & 0xffffff, type = world.simple(SIMPLE[k.type(r)] || "object"), blob = dll.blob(k.value(r)), v = new DataView(blob.buffer, blob.byteOffset, blob.byteLength), at = section.defaultData.size + extra.defaultData.length, o = extra.defaultData;
+        const isNull = k.type(r) === 0x12;
+        if (!isNull) { if (type.k === "i4") o.smallSigned(v.getInt32(0, true)); else if (type.k === "u4") o.small(v.getUint32(0, true)); else if (type.k === "string") { const s = utf8.encode(new TextDecoder("utf-16le").decode(blob)); o.smallSigned(s.length); o.add(s); } else o.add(blob); }
+        if (parent >>> 24 === 4) defaults.push([p.fields[row].i, typeRow(isNull ? world.simple("object") : type).i, isNull ? -1 : at]); else if (parent >>> 24 === 8 && paramAt.has(row)) paramDefaults.push([paramAt.get(row), typeRow(isNull ? world.simple("object") : type).i, isNull ? -1 : at]);
+      }
+      const [from, count] = attributes(p), fileName = str(p.name + ".dll"), a = dll.t("Assembly");
+      extra.images.i32(fileName, section.assemblies.rows + pn, firstType, p.defs.length, -1, 0, -1, 1, from, count);
+      extra.assemblies.i32(imageRow, 0x20000001, 0, 0, str(p.name), str(a.rows ? a.culture(1) : ""), str(""), 32772, 0, 0, a.rows ? a.major(1) : 0, a.rows ? a.minor(1) : 0, a.rows ? a.build(1) : 0, a.rows ? a.revision(1) : 0, 0, 0);
+    });
+    for (const r of defaults.sort((a, b) => a[0] - b[0])) extra.fieldDefaults.i32(...r);
+    for (const r of paramDefaults.sort((a, b) => a[0] - b[0])) extra.paramDefaults.i32(...r);
+
+    // --- where the code of every function is
+    const invokerList = [], invokerRow = new Map(), invoker = (f) => { const g = compiler.invokerFor(f); if (!invokerRow.has(g)) { invokerRow.set(g, codeReg.invokerCount + invokerList.length); invokerList.push(compiler.tabled(g)); } return invokerRow.get(g); };
+    for (const p of plugins) {
+      const n = p.methods.length - 1 > 0 ? p.methods.length - 1 : 0, code = alloc(4 * n + 4), inv = alloc(4 * n + 4), thunks = [];
+      for (let r = 1; r <= n; r++) {
+        const m = p.methods[r]; let c = 0, i = -1;
+        if (m && !m.abstract && !m.genericCount && !m.owner.genericCount && !m.owner.broken) { const f = compiler.functionFor(m, named(m.owner)); c = compiler.tabled(compiler.guarded(f)); i = invoker(f); if (m.virtual && m.owner.isStruct) thunks.push([m.token, compiler.tabled(compiler.unboxed(f))]); }
+        put(code + (r - 1) * 4, c); put(inv + (r - 1) * 4, i);
+      }
+      const th = alloc(8 * thunks.length + 4); thunks.forEach(([t, c], k) => put(th + k * 8, t, c));
+      modules.push(put(alloc(68), data(utf8.encode(p.name + ".dll\0")), n, code, thunks.length, th, inv, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    const genericRows = generic.map((f) => ({ spec: specRow(f.m, f.owner.args || [], f.margs), code: compiler.tabled(f), invoker: invoker(f), thunk: f.m.virtual && f.m.owner.isStruct ? compiler.tabled(compiler.unboxed(f)) : 0 }));
+
+    // --- the longer lists in the game's memory
+    const copyOf = (from, count, more) => { const at = alloc((count + more.length) * 4), b = machine.bytes(); b.copyWithin(at, from, from + count * 4); put(at + count * 4, ...more); return at; };
+    const R = metaReg.at, K = codeReg.at, w32 = (at) => mem().getInt32(at, true);
+    const longer = (countAt, more) => { const count = w32(countAt); if (!more.length) return; const at = copyOf(w32(countAt + 4), count, more); put(countAt, count + more.length, at); };
+    const genericCount = w32(K + 8);
+    { const at = copyOf(w32(K + 12), genericCount, genericRows.map((g) => g.code)), th = copyOf(w32(K + 16), genericCount, genericRows.map((g) => g.thunk)); put(K + 8, genericCount + genericRows.length, at, th); }
+    longer(K + 20, invokerList);
+    longer(K + 60, modules);
+    longer(R, newClasses); longer(R + 8, newInsts);
+    { const n = w32(R + 16), at = alloc((n + genericRows.length) * 16), b = machine.bytes(); b.copyWithin(at, w32(R + 20), w32(R + 20) + n * 16); genericRows.forEach((g, k) => put(at + (n + k) * 16, g.spec, genericCount + k, g.invoker, g.thunk ? genericCount + k : -1)); put(R + 16, n + genericRows.length, at); }
+    longer(R + 24, newTypes);
+    { const n = w32(R + 32), at = alloc((n + newSpecs.length) * 12), b = machine.bytes(); b.copyWithin(at, w32(R + 36), w32(R + 36) + n * 12); newSpecs.forEach((s, k) => put(at + (n + k) * 12, ...s)); put(R + 32, n + newSpecs.length, at); }
+    longer(R + 40, fieldOffsets); longer(R + 48, sizes);
+
+    // --- the name table with the new rows
+    const order = Object.entries(SECTION).sort((a, b) => a[1] - b[1]).map(([n]) => n), old = world.metadata;
+    let total = 256; for (const n of order) total += ((section[n].size + extra[n].length + 3) & ~3);
+    const metadata = new Uint8Array(total), head = new DataView(metadata.buffer); metadata.set(old.subarray(0, 8)); let at = 256;
+    order.forEach((n, k) => { const s = section[n], more = extra[n].bytes(); head.setInt32(8 + k * 8, at, true); head.setInt32(12 + k * 8, s.size + more.length, true); metadata.set(old.subarray(s.at, s.at + s.size), at); metadata.set(more, at + s.size); at += (s.size + more.length + 3) & ~3; });
+
+    const wasm = compiler.build(machine.table, placed, options.names !== false);
+    return { world, metadata, wasm, table: placed.length, classes, compiler, problems: classes.problems, notes: compiler.notes, slots: slotCount, slotNames, registered, added: Object.fromEntries(order.map((n) => [n, extra[n].length])) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Plugins: real C# mods inside the browser version
+  //
+  // Only when switched on and a mod with a plugin is installed:
+  //   1. While the game downloads, a few of its inner functions are made reachable
+  //      and its table of functions may grow.
+  //   2. Before the game starts, the plugins are linked into its tables (link.js)
+  //      and translated to WebAssembly (compile.js).
+  //   3. When the game looks for mods, it is told about the new ones.
+  // ---------------------------------------------------------------------------
+  const Plugins = (() => {
+    // Places of the game's inner functions. They have no names, so they only fit
+    // this build of the port: with any other number of functions, plugins stay off.
+    const EXTRAS = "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KpICezoAAAQUKAYAAAo5EgAAAAIoIwAABgJ7OgAABBdvIwAACiqKAns6AAAEFCgGAAAKORAAAAACezoAAARvJAAACiglAAAKKjICcg0AAHAoKQAACioiAgMoKQAACiomAgMEKCoAAAoqigIUKAYAAAo5BgAAAAI4CgAAAHI3AABwKCsAAApzLAAACioacy0AAAoqVtAiAAABKC4AAApyZQAAcG8vAAAKKgoWKhp+MAAACioAGzADAG0AAAACAAAR0CcAAAEoLgAACigxAAAKCn4yAAAKbzMAAAoMOCkAAAAIbzQAAAoLB281AAAKAig2AAAKOREAAAB+UAAABAYHczcAAApvOAAACghvOQAACjrM////3Q0AAAAIOQYAAAAIbzoAAArcBnQnAAABKgAAAAEQAAACABsAPlkADQAAAAAbMAQAcQAAAAMAABF+UAAABG87AAAKCzg2AAAAEgEoPAAACgoSACg9AAAKAig+AAAKORwAAAASACg/AAAKb0AAAApvQQAACm9CAAAKDN0pAAAAEgEoQwAACjq+////3Q4AAAASAf4WBwAAG286AAAK3BYWFhZzRAAACioIKgAAAAEQAAACAAsATFcADgAAAAAyAigxAAAGb0UAAAoqMgIoMQAABm9FAAAKKjICKDEAAAZvRgAACioyAigxAAAGb0cAAAoqMgIoMQAABm9IAAAKKjICKDEAAAZvRgAACioafjAAAAoqGn4wAAAKKi5zSQAACoBQAAAEKhswAgBZAAAABAAAEX4yAAAKbzMAAAoLOCQAAAAHbzQAAAoKBm9AAAAKAig+AAAKOQwAAAAGbzUAAAoM3SMAAAAHbzkAAAo60f///90NAAAABzkGAAAAB286AAAK3H4wAAAKKggqAAAAARAAAAIACwA5RAANAAAAABMwAgApAAAABQAAEQIoOwAABgoGfjAAAAooNgAACjkGAAAABjgLAAAAcncAAHAGKEoAAAoqLnKHAABwc0sAAAoqLnLDAABwc0sAAAoqCgIqHhaNCAAAGyoTMAMAIwAAAAYAABEDjQkAABsKFgs4DAAAAAYHAqQJAAAbBxdYCwcDP+3///8GKgATMAQAIQAAAAcAABEDjTIAAAEKFgs4CgAAAAYHAgdYngcXWAsHAz/v////BioAAAAbMAEAXwAAAAgAABEWChIC/hUKAAAbCAsCb0wAAAoTBDgYAAAAEQRvTQAACg0GOQYAAAAoPgAABnoXCgkLEQRvOQAACjrc////3Q8AAAARBDkHAAAAEQRvOgAACtwGOgYAAAAoPQAABnoHKgABEAAAAgAUAC5CAA8AAAAAGzACAGsAAAAIAAARFgoSAv4VDQAAGwgLAm9OAAAKEwQ4JAAAABEEb08AAAoNAwlvUAAACjkQAAAABjkGAAAAKD4AAAZ6FwoJCxEEbzkAAAo60P///90PAAAAEQQ5BwAAABEEbzoAAArcBjoGAAAAKD0AAAZ6ByoAARAAAAIAFAA6TgAPAAAAABswAQBTAAAACAAAERYKEgL+FREAABsICwJvUQAAChMEOBgAAAARBG9SAAAKDQY5BgAAACg+AAAGehcKCQsRBG85AAAKOtz////dDwAAABEEOQcAAAARBG86AAAK3AcqAAEQAAACABQALkIADwAAAAAbMAIAXwAAAAgAABEWChIC/hUUAAAbCAsCb1MAAAoTBDgkAAAAEQRvVAAACg0DCW9VAAAKORAAAAAGOQYAAAAoPgAABnoXCgkLEQRvOQAACjrQ////3Q8AAAARBDkHAAAAEQRvOgAACtwHKgABEAAAAgAUADpOAA8AAAAAGzABAD8AAAAJAAARAm9WAAAKCzgOAAAAB29XAAAKCgYM3SMAAAAHbzkAAAo65////90NAAAABzkGAAAAB286AAAK3Cg9AAAGeggqAAEQAAACAAcAIyoADQAAAAAbMAIASwAAAAkAABECb1gAAAoLOBoAAAAHb1kAAAoKAwZvWgAACjkHAAAABgzdIwAAAAdvOQAACjrb////3Q0AAAAHOQYAAAAHbzoAAArcKD0AAAZ6CCoAARAAAAIABwAvNgANAAAAABswAQBDAAAACgAAEQJvWwAACgs4DgAAAAdvXAAACgoGDN0nAAAAB285AAAKOuf////dDQAAAAc5BgAAAAdvOgAACtwSA/4VHwAAGwkqCCoAARAAAAIABwAjKgANAAAAABswAgBPAAAACgAAEQJvXQAACgs4GgAAAAdvXgAACgoDBm9fAAAKOQcAAAAGDN0nAAAAB285AAAKOtv////dDQAAAAc5BgAAAAdvOgAACtwSA/4VIwAAGwkqCCoAARAAAAIABwAvNgANAAAAABswAQBTAAAACAAAERYKEgL+FSQAABsICwJvYAAAChMEOAwAAAARBG9hAAAKDRcKCQsRBG85AAAKOuj////dDwAAABEEOQcAAAARBG86AAAK3AY6BgAAACg9AAAGegcqAAEQAAACABQAIjYADwAAAAAbMAIAXwAAAAgAABEWChIC/hUnAAAbCAsCb2IAAAoTBDgYAAAAEQRvYwAACg0DCW9kAAAKOQQAAAAXCgkLEQRvOQAACjrc////3Q8AAAARBDkHAAAAEQRvOgAACtwGOgYAAAAoPQAABnoHKgABEAAAAgAUAC5CAA8AAAAAGzABAD4AAAALAAAREgH+FSsAABsHCgJvZQAACg04CQAAAAlvZgAACgwICglvOQAACjrs////3Q0AAAAJOQYAAAAJbzoAAArcBioAAAEQAAACABEAHi8ADQAAAAAbMAIASgAAAAsAABESAf4VLgAAGwcKAm9nAAAKDTgVAAAACW9oAAAKDAMIb2kAAAo5AgAAAAgKCW85AAAKOuD////dDQAAAAk5BgAAAAlvOgAACtwGKgAAARAAAAIAEQAqOwANAAAAABswAwBPAAAACQAAEQJvagAACgs4GQAAAAdvawAACgoDJRdZEAE6BwAAAAYM3SgAAAAHbzkAAAo63P///90NAAAABzkGAAAAB286AAAK3HITAQBwc2wAAAp6CCoAARAAAAIABwAuNQANAAAAABswAwBOAAAACgAAEQJvbQAACgs4GQAAAAdvbgAACgoDJRdZEAE6BwAAAAYM3ScAAAAHbzkAAAo63P///90NAAAABzkGAAAAB286AAAK3BID/hU2AAAbCSoIKgAAARAAAAIABwAuNQANAAAAABMwAgAQAAAADAAAEQISAP4VNwAAGwYoAgAAKyoTMAIAGwAAAA0AABECc28AAAoKBm9wAAAKOgcAAAAGA29xAAAKBioAEzADAB4AAAAOAAARc3MAAAoKBgJ9dAAACgYDfXUAAAoGJR/+fXYAAAoqAAATMAMAHgAAAA8AABFzdwAACgoGA314AAAKBgJ9eQAACgYlH/59egAACioAABMwAwAeAAAAEAAAEXN7AAAKCgYDfXwAAAoGAn19AAAKBiUf/n1+AAAKKgAAEzABAA8AAAANAAARAnN/AAAKCgZvgAAACgYqABMwAwAeAAAAEQAAEXOBAAAKCgYCfYIAAAoGA32DAAAKBiUf/n2EAAAKKgAAEzADAB4AAAASAAARc4UAAAoKBgJ9hgAACgYDfYcAAAoGJR/+fYgAAAoqAAATMAMAJQAAABMAABFziQAACgoGAn2KAAAKBgN9iwAACgYEfYwAAAoGJR/+fY0AAAoqAAAAEzADACUAAAAUAAARc44AAAoKBgJ9jwAACgYDfZAAAAoGBH2RAAAKBiUf/n2SAAAKKgAAABswAwB4AAAAFQAAESiTAAAKCgJvlAAACgsDb5QAAAoMOCkAAAAIbzkAAAo5FwAAAAYHb5UAAAoIb5UAAApvlgAACjoHAAAAFg3dNAAAAAdvOQAACjrM////CG85AAAKFv4BDd0aAAAACDkGAAAACG86AAAK3Ac5BgAAAAdvOgAACtwJKgEcAAACABQASFwADQAAAAACAA0AXGkADQAAAAAbMAMAZgAAAAgAABEWChIC/hVEAAAbCAsCb5cAAAoTBDgfAAAAEQRvmAAACg0GOQ0AAAADBwlvmQAACjgBAAAACQsXChEEbzkAAAo61f///90PAAAAEQQ5BwAAABEEbzoAAArcBjoGAAAAKD0AAAZ6ByoAAAEQAAACABQANUkADwAAAAAbMAMAPAAAABYAABECb5oAAAoLOBEAAAAHb5sAAAoKBAMGb5wAAAoQAQdvOQAACjrk////3Q0AAAAHOQYAAAAHbzoAAArcAyoBEAAAAgAHACYtAA0AAAAAGzADAEIAAAAWAAARAm+dAAAKCzgRAAAAB2+eAAAKCgQDBm+fAAAKEAEHbzkAAAo65P///90NAAAABzkGAAAAB286AAAK3AUDb6AAAAoqAAABEAAAAgAHACYtAA0AAAAAGzACADgAAAAXAAARFgoCb6EAAAoMOAsAAAAIb6IAAAoLBhdYCghvOQAACjrq////3Q0AAAAIOQYAAAAIbzoAAArcBioBEAAAAgAJACApAA0AAAAAGzACAEQAAAAXAAARFgoCb6MAAAoMOBcAAAAIb6QAAAoLAwdvpQAACjkEAAAABhdYCghvOQAACjre////3Q0AAAAIOQYAAAAIbzoAAArcBioBEAAAAgAJACw1AA0AAAAAGzADAEYAAAAYAAARc6YAAAoKAm+nAAAKDDgVAAAACG+oAAAKCwYDB2+pAAAKB2+qAAAKCG85AAAKOuD////dDQAAAAg5BgAAAAhvOgAACtwGKgAAARAAAAIADQAqNwANAAAAABswBABMAAAAGQAAEXOrAAAKCgJvrAAACgw4GwAAAAhvrQAACgsGAwdvrgAACgQHb68AAApvsAAACghvOQAACjra////3Q0AAAAIOQYAAAAIbzoAAArcBioBEAAAAgANADA9AA0AAAAAGzADAI8AAAAaAAARKLEAAAoKFgsSA/4VXgAAGwkMAm+yAAAKEwU4LwAAABEFb7MAAAoTBAMRBG+0AAAKEwYHOREAAAAGEQYIb7UAAAoEWhY+BQAAABEGDBcLEQVvOQAACjrF////3Q8AAAARBTkHAAAAEQVvOgAACtwHOhkAAAASA/4VXgAAGwmMXgAAGzkGAAAAKD0AAAZ6CCoAARAAAAIAGgBFXwAPAAAAABswAwCFAAAAGwAAESi2AAAKChYLEgP+FWMAABsJDAJvtwAAChMFOCUAAAARBW+4AAAKEwQHOREAAAAGEQQIb7kAAAoDWhY+BQAAABEEDBcLEQVvOQAACjrP////3Q8AAAARBTkHAAAAEQVvOgAACtwHOhkAAAASA/4VYwAAGwmMYwAAGzkGAAAAKD0AAAZ6CCoAAAABEAAAAgAaADtVAA8AAAAAJgIDFSgDAAArKiYCAxcoAwAAKyoiAhUoBAAAKyoiAhcoBAAAKyomAgMVKAUAACsqJgIDFygFAAArKiYCAxUoBgAAKyomAgMXKAYAACsqJgIDFSgHAAArKiYCAxcoBwAAKyomAgMVKAgAACsqJgIDFygIAAArKiICFSgJAAArKiICFygJAAArKiICFSgKAAArKiICFygKAAArKiICFSgLAAArKiICFygLAAArKhswAgA4AAAAHAAAERYKAm+6AAAKDDgLAAAACG+7AAAKCwYHWAoIbzkAAAo66v///90NAAAACDkGAAAACG86AAAK3AYqARAAAAIACQAgKQANAAAAABswAgA5AAAAHQAAERZqCgJvvAAACgw4CwAAAAhvvQAACgsGB1gKCG85AAAKOur////dDQAAAAg5BgAAAAhvOgAACtwGKgAAAAEQAAACAAoAICoADQAAAAAbMAIAQwAAAB4AABEjAAAAAAAAAAAKAm++AAAKDDgNAAAACG+/AAAKawsGB2xYCghvOQAACjro////3Q0AAAAIOQYAAAAIbzoAAArcBmsqAAEQAAACABEAIjMADQAAAAAbMAIAQQAAAB8AABEjAAAAAAAAAAAKAm/AAAAKDDgMAAAACG/BAAAKbAsGB1gKCG85AAAKOun////dDQAAAAg5BgAAAAhvOgAACtwGKgAAAAEQAAACABEAITIADQAAAAAbMAMAPgAAABcAABEWCgJvwgAACgw4EQAAAAhvwwAACgsGAwdvxAAAClgKCG85AAAKOuT////dDQAAAAg5BgAAAAhvOgAACtwGKgAAARAAAAIACQAmLwANAAAAABswAwA/AAAAIAAAERZqCgJvxQAACgw4EQAAAAhvxgAACgsGAwdvxwAAClgKCG85AAAKOuT////dDQAAAAg5BgAAAAhvOgAACtwGKgABEAAAAgAKACYwAA0AAAAAGzADAEgAAAAhAAARIwAAAAAAAAAACgJvyAAACgw4EgAAAAhvyQAACgsGAwdvygAACmxYCghvOQAACjrj////3Q0AAAAIOQYAAAAIbzoAAArcBmsqARAAAAIAEQAnOAANAAAAABswAwBGAAAAIQAAESMAAAAAAAAAAAoCb8sAAAoMOBEAAAAIb8wAAAoLBgMHb80AAApYCghvOQAACjrk////3Q0AAAAIOQYAAAAIbzoAAArcBioAAAEQAAACABEAJjcADQAAAAAbMAIAVgAAACIAABEjAAAAAAAAAAAKFgsCb7oAAAoNOBAAAAAJb7sAAAoMBghsWAoHF1gLCW85AAAKOuX////dDQAAAAk5BgAAAAlvOgAACtwHOgYAAAAoPQAABnoGB2xbKgAAARAAAAIAEwAlOAANAAAAABswAgBYAAAAIwAAESMAAAAAAAAAAAoWCwJvvgAACg04EQAAAAlvvwAACmsMBghsWAoHF1gLCW85AAAKOuT////dDQAAAAk5BgAAAAlvOgAACtwHOgYAAAAoPQAABnoGB2xbayoBEAAAAgATACY5AA0AAAAAGzACAFYAAAAkAAARIwAAAAAAAAAAChYLAm/AAAAKDTgQAAAACW/BAAAKbAwGCFgKBxdYCwlvOQAACjrl////3Q0AAAAJOQYAAAAJbzoAAArcBzoGAAAAKD0AAAZ6BgdsWyoAAAEQAAACABMAJTgADQAAAAAbMAMAXAAAACUAABEjAAAAAAAAAAAKFgsCb84AAAoNOBYAAAAJb88AAAoMBgMIb9AAAApsWAoHF1gLCW85AAAKOt/////dDQAAAAk5BgAAAAlvOgAACtwHOgYAAAAoPQAABnoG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2xkBGwAAAAAeAnsqAQAKKjICeyoBAAqMogAAGyoAAAAbMAIAYQAAACcAABECex0BAAoKAhd9KwEACgIVfR0BAAoGRQIAAAA9AAAABQAAADg4AAAA3RcAAAACeycBAAo5CwAAAAJ7JwEACm86AAAK3N0XAAAAAnshAQAKOQsAAAACeyEBAApvOgAACtwqAAAAARwAAAIAKAAFLQAXAAAAAAIAKAAhSQAXAAAAABpz5gAACnoeAigsAQAKKgATMAMANAAAAC0AABECfB0BAAoWH/4o6QAACh/+MwICKnMtAQAKCgYCey4BAAp9LgEACgYCey8BAAp9LwEACgYqHgIo7QAACiobMAQAOAEAACYAABECezABAAoKAhV9MAEAChYLBkUCAAAABQAAABkAAAA4EQEAAAICezEBAApvMgEACn0zAQAKH/0KBhdZRQEAAAA1AAAAOLUAAAACAnszAQAKbzQBAAp9NQEACgICezYBAAoCezUBAApvNwEACm84AQAKfTkBAAof/QoGF1lFAQAAAEkAAAA4RAAAAAICezkBAApvOgEACn07AQAKAgJ7PAEACgJ7NQEACgJ7OwEACm89AQAKfT4BAAoCez8BAAotBwIXfTABAAoXC91pAAAAAns5AQAKbzkAAAo6rP///90bAAAABywB3AJ7OQEACjkLAAAAAns5AQAKbzoAAArcAnszAQAKbzkAAAo6O////90bAAAABywB3AJ7MwEACjkLAAAAAnszAQAKbzoAAArcAhV9MAEAChYqFyoBHAAAAgB4AGriABsAAAAAAgA3ANsSARsAAAAAHgJ7PgEACioyAns+AQAKjKwAABsqAAAAGzACAGEAAAAnAAARAnswAQAKCgIXfT8BAAoCFX0wAQAKBkUCAAAAPQAAAAUAAAA4OAAAAN0XAAAAAns5AQAKOQsAAAACezkBAApvOgAACtzdFwAAAAJ7MwEACjkLAAAAAnszAQAKbzoAAArcKgAAAAEcAAACACgABS0AFwAAAAACACgAIUkAFwAAAAAac+YAAAp6HgIoQQEACioAEzADAEAAAAAuAAARAnwwAQAKFh/+KOkAAAof/jMCAipzQwEACgoGAntEAQAKfUQBAAoGAntFAQAKfUUBAAoGAntGAQAKfUYBAAoGKh4CKO0AAAoqGzAEAAABAAAmAAARAntHAQAKCgIVfUcBAAoWCwZFAgAAAAUAAAAZAAAAONkAAAACAntIAQAKb0kBAAp9SgEACh/9CgYXWUUBAAAAFAAAAAICe0sBAApvTAEACn1NAQAKH/0KBhdZRQEAAABCAAAAOD0AAAACAntOAQAKAntKAQAKb08BAAoCe00BAApvUAEACm9RAQAKfVIBAAoCe1MBAAotBwIXfUcBAAoXC91ZAAAAAntKAQAKbzkAAAo5EAAAAAJ7TQEACm85AAAKOqP////dGwAAAAcsAdwCe00BAAo5CwAAAAJ7TQEACm86AAAK3N0LAAAABywB3AIoVAEACtwCFX1HAQAKFioXKgEcAAACAFcAc8oAGwAAAAACADcAs+oACwAAAAAeAntSAQAKKjICe1IBAAqMtgAAGyoAAAAbMAIAUQAAACcAABECe0cBAAoKAhd9UwEACgIVfUcBAAoGRQIAAAAtAAAABQAAADgoAAAA3RcAAAACe00BAAo5CwAAAAJ7TQEACm86AAAK3N0HAAAAAihUAQAK3CoAAAABHAAAAgAoAAUtABcAAAAAAgAoACFJAAcAAAAAGnPmAAAKeh4CKFYBAAoqABMwAwBAAAAALwAAEQJ8RwEAChYf/ijpAAAKH/4zAgIqc1gBAAoKBgJ7WQEACn1ZAQAKBgJ7WgEACn1aAQAKBgJ7WwEACn1bAQAKBipeAntKAQAKOQsAAAACe0oBAApvOgAACioTMAMALQAAADAAABEWCjgYAAAAAwIGb1wBAApvXQEACjoCAAAAFioGF1gKBgJvXgEACj/c////FyoAAAATMAMALwAAADAAABECb18BAAoXWQo4GAAAAAMCBm9gAQAKb2EBAAo5AgAAAAYqBhdZCgYWPOH///8VKgATMAMAPQAAADEAABECb2IBAAoXWQo4HgAAAAMCBm9jAQAKb2QBAAo5CAAAAAIGb2MBAAoqBhdZCgYWPNv///8SAf4VvgAAGwcqNgIDKGUBAAooDAAAKyoAEzADAEsAAAAyAAARFgoCb2YBAAoXWQs4MQAAAAYHWBdjDAQCCG9nAQAKA29oAQAKDQk6AgAAAAgqCRY8CQAAAAgXWAo4BAAAAAgXWQsGBz7I////BmYqABswAwBOAAAAMwAAEShpAQAKCgJvagEACgw4GwAAAAhvawEACgsGAwdvbAEACjkHAAAAFw3dHwAAAAhvOQAACjra////3Q0AAAAIOQYAAAAIbzoAAArcFioJKgAAARAAAAIADQAwPQANAAAAADICb20BAAqlxgAAGyoac24BAAoqMgJzbwEACihwAQAKKjICb3EBAAqlygAAGyoAABswAgBBAAAANAAAEQNzcgEACihzAQAKCzgQAAAAEgEodAEACgoCBm91AQAKJhIBKHYBAAo65P///90OAAAAEgH+FswAABtvOgAACtwqAAAAARAAAAIADAAmMgAOAAAAABMwAwAmAAAANQAAEXN3AQAKCgYDc3gBAAp9eQEACgIG/gZ6AQAKc3sBAApvfAEACiYqAAAbMAIAZAAAADYAABEDc30BAAoKBm9+AQAKAm9+AQAKOwIAAAAWKgZvfwEACgw4GwAAABICKIABAAoLAgdvgQEACjoHAAAAFg3dIQAAABICKIIBAAo62f///90OAAAAEgL+FtIAABtvOgAACtwXKgkqARAAAAIAIQAxUgAOAAAAABswAgBHAAAANwAAEQNvgwEACgs4GgAAAAdvhAEACgoCBm+FAQAKOgcAAAAWDN0fAAAAB285AAAKOtv////dDQAAAAc5BgAAAAdvOgAACtwXKggqAAEQAAACAAcALzYADQAAAAAeAijtAAAKKkICe4YBAAoDb4cBAAoW/gEqAAAAGzADAHoAAAA4AAARc4gBAAoKOB4AAAAGFgJviQEACm+KAQAKb4sBAAoCAm+JAQAKb4wBAAoCb4kBAAoDQNb///8CBG+NAQAKCwZvjgEACg04EAAAABIDKI8BAAoMAghvjQEACiYSAyiQAQAKOuT////dDgAAABID/hbbAAAbbzoAAArcByoAAAEQAAACAEQAJmoADgAAAAATMAMANAAAADkAABECb5EBAAoKAgNvkgEACjgVAAAAAm+TAQAKCwIHb5QBAAoCB2+SAQAKBiUXWQoWPeD///8qNgICb5UBAApvlgEACioAABswAgBSAAAAOgAAEXOXAQAKCgJvmAEACgw4GgAAAAhv5QAACqVJAAABCwYSASiZAQAKb5oBAAomCG85AAAKOtv////dFAAAAAh1LAAAASUNOQYAAAAJbzoAAArcBioAAAEQAAACAA0ALzwAFAAAAAAiAhQomwEACioqAgMEFiicAQAKKioCFBYDKJ0BAAoqABMwAQAOAAAAOwAAESieAQAKChIAKJ8BAAoqAAATMAEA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CijfAQAKBAUOBQ4GKAQCAAoqfgIDKNQBAAoiAAAAPyjTAQAKBAUOBA4FDgYoBAIACioAABMwBAAxAAAATQAAEQIDKNQBAAoiAAAAPyjTAQAKBAMCKB4AAAoKEgAoHwAACiIAAABAW1gFDgQoBwIACioGKgATMAMAMAAAADAAABEiAAAAACIAAIA/AijfAQAKKOIBAAoiAAB/Q1oiAAAAP1hpChIAcmMBAHAoCAIACiraDwB76gEACijvAAAGDwB76wEACijvAAAGDwB77AEACijvAAAGDwB77QEACijvAAAGKAkCAAoqABMwAwApAAAAUAAAEQJvCgIACgoSAHveAQAKEgB74AEACgJvCwIACgsSAXvXAQAKcwwCAAoqJgIDFCjzAAAGKgATMAQAeAAAAFEAABECAwQSACgNAgAKOgIAAAAWKgJvDgIACgsSAHveAQAKEgEoDwIACkRLAAAAEgB74AEAChIBKBACAApEOAAAABIAe94BAAoSASgPAgAKEgEoEQIAClhCHQAAABIAe+ABAAoSASgQAgAKEgEoEgIAClj+Axb+ASsBFioGKgYqGigTAgAKKlICAm8UAgAKAygVAgAKFm8WAgAKKlICAm8UAgAKAygVAgAKBG8WAgAKKlICAm8UAgAKAygVAgAKFm8XAgAKKlICAm8UAgAKAygVAgAKBG8XAgAKKlICA28YAgAKAm8VAAAKA28ZAgAKKgYqBioTMAIAjQAAAAAAAAACbxUAAAoDbxUAAApvFgAACm8aAgAKAm8VAAAKA28VAAAKbxsCAApvGQIACgIDbxwCAApvHQIACgIDbx4CAApvHwIACgIDbyACAApvIQIACgIDbyICAApvIwIACgIDbyQCAApvJQIACgIDbyYCAApvJwIACgIDbygCAApvKQIACgIDbyoCAApvKwIACirGAg8Be9UBAAoCbywCAAprWg8Be9YBAAoCby0CAAprWg8Be9cBAApzDAIACm8uAgAKKmoiAAAAACIAAAAAIgAAAAAiAAAAAHMoAAAKKgYqBioAABMwBAA1AAAAUgAAEQOOaQJvLwIACigGAgAKChYLOBcAAAACBwMHjwQAAAFxBAAAAW8iAAAKBxdYCwcGP+L///8qPgIDbwcAAAoCBG8IAAAKKj4CA28LAAAKAgRvDAAACioiAgNvEAAACio+AgNvBwAACgIDbwgAAAoqjgIDIgAAAABvCQAACm8HAAAKAgMiAACAP28JAAAKbwgAAAoqjgIDIgAAAABvCgAACm8LAAAKAgMiAACAP28KAAAKbwwAAAoqBioGKgYqaiIAAIA/IgAAgD8iAACAPyIAAIA/cygAAAoqChcqAAATMAIASwAAAFMAABECbzACAAoKBhQoEQAACjkBAAAAKgNvMQIACgMGbzICAApvMwIACgMGbzQCAApvNQIACgMGbzYCAApvNwIACgMGbzgCAApvOQIACioeFo19AAABKnYCKDoCAAo5EAAAAAIoOwIACig8AgAKOAEAAAAUKmoCAig9AgAKAwMDcwwCAAoo1AEACig+AgAKKsICJW8WAAAKBBQoEQAACjkGAAAAAzgMAAAABG8bAgAKAygVAgAKKNQBAApvGgIACioAAAATMAQANgAAAE0AABESAAMEBSgMAgAKAiVvFgAACg4EF0ARAAAAAm8bAgAKBigVAgAKOAEAAAAGKNQBAApvGgIACioGKi4CAxb+AW8jAAAKKioCbz8CAAoW/gEqChcqTgNvQAIACgMCb0ECAApvQgIACioKFypOA28OAAAKAwJvMgIACm9DAgAKKjYCA29EAgAKb0UCAAoqOgIDb0YCAAoEb0cCAAoqBioTMAcAMQMAAFQAABECbzICAAoKAm80AgAKCwJvNgIACgwIjmkGjmlACwAAAAeOaQaOaTsBAAAAKgaOaY0EAAABDQaOaY0EAAABEwQCbzgCAAoTBRYTBjjeAQAAEQURBpQTBxEFEQYXWJQTCBEFEQYYWJQTCQYRCI8EAAABcQQAAAEGEQePBAAAAXEEAAABKB4AAAoTCgYRCY8EAAABcQQAAAEGEQePBAAAAXEEAAABKB4AAAoTCwgRCI9pAAABe94BAAoIEQePaQAAAXveAQAKWRMMCBEJj2kAAAF73gEACggRB49pAAABe94BAApZEw0IEQiPaQAAAXvgAQAKCBEHj2kAAAF74AEAClkTDggRCY9pAAABe+ABAAoIEQePaQAAAXvgAQAKWRMPEQwRD1oRDREOWlkTEBEQIgAAAABABQAAADjrAAAAEQoRDyjTAQAKEQsRDijTAQAKKB4AAAoiAACAPxEQWyjTAQAKExERCxEMKNMBAAoRChENKNMBAAooHgAACiIAAIA/ERBbKNMBAAoTEgkRB48EAAABJXEEAAABEREo1AEACoEEAAABCREIjwQAAAElcQQAAAERESjUAQAKgQQAAAEJEQmPBAAAASVxBAAAARERKNQBAAqBBAAAAREEEQePBAAAASVxBAAAARESKNQBAAqBBAAAAREEEQiPBAAAASVxBAAAARESKNQBAAqBBAAAAREEEQmPBAAAASVxBAAAARESKNQBAAqBBAAAAREGGVgTBhEGGFgRBY5pPxX+//8GjmmNaAAAARMTFhMUONIAAAAJERSPBAAAAXEEAAABBxEUjwQAAAFxBAAAAQcRFI8EAAABcQQAAAEJERSPBAAAAXEEAAABKPgBAAoo0wEACigeAAAKExUSFSgfAAAKExYRFiIAAAAAQxEAAAARFSIAAIA/ERZbKNMBAAoTFRETERSPaAAAARIVe9UBAAoSFXvWAQAKEhV71wEACgcRFI8EAAABcQQAAAERFSjyAQAKEQQRFI8EAAABcQQAAAEo+AEACiIAAAAAQQYAAAAVOAEAAAAXa3PdAQAKgWgAAAERFBdYExQRFAaOaT8k////AhETb0gCAAoqBio6AgMCb0kCAApvSgIACio6AgJvSwIACgNvSgIACioiAgNvTAIACioiAgNvTAIACioiAgMoTQIACiomAgMEb04CAAoqPgIDBAUOBA4FFm9PAgAKKjYCAwQFDgQWb1ACAAoqJgIDFnNRAgAKKiYCAwRzUQIACioqAgMEBXNSAgAKKjICAwQFDgRzUwIACioTMAUAFgAAAFUAABECAwQFDgRzUwIACgoGDgVvVAIACgYqwgIUKBEAAAo5AQAAACooVQIACgIoEQAACjkGAAAAFChWAgAKAm9XAgAKAiglAAAKKgYqBioGKgAAABswAgBIAAAAVgAAEQJvWAIACgs4FwAAAAdv5QAACnSIAAABCgYiAAAAAG9ZAgAKB285AAAKOt7////dFAAAAAd1LAAAASUMOQYAAAAIbzoAAArcKgEQAAACAAcALDMAFAAAAAA6Am9aAgAKIgAAAAD+AioGKhoiAACAPyoGKgYqBioeAm9bAgAKKh4Cb1wCAAoqGij1AQAKKgYqBioGKgYqBioGKgYqBioGKgYqBioGKgYqBioGKgYqOgMCb10CAAooTQIACiYqBioKGSoKFioTMAMARwIAAFcAABECb14CAAoQAAJvqgEAChdACAAAAAIWb18CAAoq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BABWgJwJBABWgK4JBAAGBoAJAQBWgMQJCABWgNIJCABWgOMJCABWgPUJCAAGBoAJAQBWgAcKDABWgA0KDABWgBMKDAAGBoAJAQBWgCMKEABWgCgKEAAGBoAJAQBWgDMKFABWgDsKFABWgEAKFABWgFUKFAAGBoAJAQBWgGYKGABWgHAKGABWgHYKGAAGBoAJAQBWgHwKHABWgIEKHABWgIoKHABWgJgKHAAGBoAJAQBWgKgKIABWgK8KIABWgLsKIABWgMYKIABWgNYKIABWgNsKIABWgN8KIABWgOQKIABWgO4KIABWgPkKIABWgAkLIABWgBALIABWgBsLIABWgCsLIABWgDgLIABWgEwLIABWgFULIABWgF0LIABWgGMLIABWgG0LIABWgHQLIAAhAIMLJAAhAIMLJAABAJYLKwABALcLKwABANoLLgAhAOwLMgAhAB0MOgABACMMQQABADEMRQABADwMRQABAD8MKwABAEUMKwABAEkMKwABAE4MKwABAFMMSQABAFYMSQAGBoAJAQBWgHQMTABWgHgMTABWgIQMTABWgJMMTAAGBoAJAQBWgKIMUABWgKkMUABWgLIMUABWgLcMUAAxAL4MVAARAPUfhgARAPEMYQBRgPYMZQABABkNSQABAB4NaQABACUNaQABAC0NaQABADYNaQABAD4NaQABAEoNaQABAFcNbgABAGUNbgABAGsNcgABAJ8NdgABAKkNdgABALQNdgABALgNSQABAL0NSQABAMgNSQABAM8NeQABAPANfQAhAPsNdgABAAAOgQAGBoAJAQBWgAYOgQBWgAoOgQBWgBAOgQBWgBgOgQBWgB0OgQBWgCQOgQAxACoOhgADACITnwIDAI4SqAIDADYTsQIDAD8TugIDAAoTqAIDAEYTsQIDAE8TugIDAFYTugIDAF8TSQADAGoTAQADAAoTqAIDACITnwIDAI4SqAIDADYTsQIDAD8TugIDAFYTugIDAF8TSQADAGoTAQADAAoTqAIDAJ8TnwIDAI4SqAIDADYTsQIDAD8TugIDAFYTugIDAF8TSQADAGoTAQADAMcTAQADAJ0QqAIDADYTsQIDAD8TugIDALoQ1gIDAFYTugIDAF8TSQADAGoTAQADAMcTAQADAJ0QqAIDADYTsQIDAD8TugIDALoQ6QIDAEYT+gIDAPATAwMDAFYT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qA4AAAEAqA4AAAEAqA4AAAEAqA4AAAEAqA4AAAEAqA4AAAEAqA4AAAEAqA4AAAEAjxAAAAEAjxAAAAIAkRAAAAEAnRAAAAEAqxAAAAIArRAAAAEAuhAAAAEAuhAAAAEAuhAAAAEABxEAAAEA9hEAAAEAuhAAAAEAuhAAAAEAuhAAAAEAuhAAAAEAuhAAAAEAuhAAAAEAuhAAAAEAuhAAAAEAjhIAAAEAjhIAAAEAnRAAAAEAsRIAAAIArRAAAAEAMQwAAAIArRAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAzhIAAAEAnRAAAAIAzhIAAAEAnRAAAAEAnRAAAAIA7BIAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAMA9xMAAAEAjhIAAAIAChMAAAMAuhAAAAEAjhIAAAIAChMAAAEAnRAAAAIAuhAAAAEAnRAAAAIAjhIAAAMAuhAAAAEAnRAAAAIAjhIAAAMAuhAAAAQA9xMAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAMA9xMAAAEAnRAAAAIAuhAAAAMAThQAAAEAnRAAAAIAThQAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAEAnRAAAAEAnRAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAnRAAAAIAuhAAAAEAORUAAAIAuhAAAAEAORUAAAIAuhAAAAEAORUAAAIAuhAAAAEAORUAAAIAsRIAAAEAORUAAAIAsRIAAAMARxUAAAEAVRUAAAIAsRIAAAEAVRUAAAEA8QwAAAEAVRUAAAEAZxUAAAEAnRAAAAIA7BIAAAEAnRAAAAIA7BIAAAEAnRAAAAIA7BIAAAEAnRAAAAIA7BIAAAEAORUAAAIAyhUAAAMAsRIAAAEAORUAAAIAyhUAAAEAORUAAAEACBYAAAEAnRAAAAEAnRAAAAIAuhAAAAMAZRYAAAEAnRACAAIACBYAAAEACBYAAAIArRAAAAEACBYAAAIArRAAAAEA8QwAAAEAnRACAAIA9xMAAAEA3RYAAAEA7RYAAAEAqxAAAAEAqxAAAAEAqxAAAAEAqxAAAAEAsRIAAAEAZxUAAAIA7BIAAAEAnRAAAAIAqxAAAAMAMRcAAAQARxUAAAEAnRAAAAIAqxAAAAMAMRcAAAQARxUAAAEAnRAAAAIAThcAAAMAURcAAAQArBUAAAEAZRYAAAEAjhIAAAIAChMAAAMARxUAAAQACBYAAAEAjhIAAAIAChMAAAEAZRYAAAIAzxcAAAEAZRYAAAEAZRYAAAIAzxcAAAEAZRYAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAjhIAAAEAjhIAAAIA+w0AAAMAZBgAAAEAChMAAAIAZxUAAAEAChMAAAIAZxUAAAEAChMAAAIAZxUAAAEAnRAAAAIAZRYAAAEAnRAAAAIAZRYAAAEAnRAAAAIAZRYAAAMAThcAAAEA9xgAAAIAnRAAAAEAnRAAAAEAjhIAAAIAChMAAAMAqxAAAAEAZxUAAAIAsRIAAAMAVRkAAAQAVxkAAAEAZxUAAAIAsRIAAAMAVRkAAAQAVxkAAAUAWRkAAAEAjhIAAAIAChMAAAMAYxkAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAjhIAAAEAjhIAAAEAjhIAAAEAjhIAAAEAjhIAAAIAChMAAAMAqxAAAAEAVRUAAAEARxUAAAIAzhIAAAMAZxUAAAEARxUAAAIAzhIAAAEAjRkAAAIAnRAAAAEAjRkAAAIAZRYAAAEAjhIAAAIAChMAAAMARxUAAAEAZRYAAAEAZRYAAAIACBYAAAEAZRYAAAIArRAAAAEAZRYAAAEAZRYAAAIAZxUAAAEAZRYAAAIAZxUAAAEAZRYAAAIAZxUAAAEAjhIAAAIAChMAAAMARxUAAAQACBYAAAEAZxUAAAIAzhIAAAEAZxUAAAEAZxUAAAEAjxAAAAIAzhIAAAEAjxAAAAIA/hkAAAMAAhoAAAEAjxAAAAEAEBoAAAIAFBoAAAMAGxoAAAQAIBoAAAEAORUAAAIAjRkAAAMAChMAAAQAqxAAAAUAGxoAAAYAIBoAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAMAMBoAAAEAjhIAAAIAChMCAAMANxoAAAEAjhIAAAIAChMCAAMANxoAAAQAMBoAAAEAjRkAAAIARhoCAAMANxoAAAQAIBoAAAUAMBoAAAEAjRkAAAIARhoCAAMANxoAAAQAIBoAAAEAjRkAAAIARhoAAAMAIBoAAAQAMBoAAAEAZRYAAAIARhoAAAMAMBoAAAEAZRYAAAIARhoAAAMAhhoAAAQAMBoAAAEAZRYAAAIAixoAAAMAVRUAAAQAMBoAAAUAqxAAAAEAZRYAAAIAixoAAAMACBYCAAQANxoAAAUAVRUAAAYAIBoAAAcAMBoAAAgAqxAAAAEAjhIAAAIAChMAAAMARhoAAAQACBYCAAUANxoAAAYAIBoAAAcAMBoAAAgAqxAAAAEAjhIAAAIAChMAAAMARhoAAAQAMBoAAAUAqxAAAAEAjhIAAAIAChMAAAMAqBoAAAEAZxUAAAEARxUAAAEAqxAAAAEAqxAAAAIAZRYAAAEAqxAAAAIAZRYAAAMARxUAAAEAORUAAAIAqxAAAAEAORUAAAIAChMAAAEA9xMAAAEAjRkAAAIAuhAAAAEAjRkAAAIAuhAAAAMAjxAAAAEAjRkAAAIAuhAAAAEAjRkAAAIAuhAAAAMAjxAAAAEAjRkAAAIAVRUAAAEAjRkAAAIAjxAAAAEAjRkAAAEARxUAAAIArBUAAAEARxUAAAIAZxUAAAEARxUAAAEARxUAAAIAChMAAAEARxUAAAIAZRYAAAEAORUAAAIAZRYAAAEAORUAAAIAjhIAAAMAChMAAAEAORUAAAIAjhIAAAMAChMAAAEAORUAAAIArRAAAAEAORUAAAIAWRkAAAEAORUAAAIARxUAAAEAORUAAAIA9xMAAAEAORUAAAIAjxAAAAEAORUAAAIAjhIAAAEAORUAAAIAChMAAAEAORUAAAEAjRkAAAIAjxAAAAEABxEAAAEAChMAAAIAThcAAAEAqxAAAAIAZxUAAAMAPAwAAAEAqxAAAAIAsRIAAAMAVRkAAAQAVxkAAAUAnRAAAAEAjRkAAAIACR4AAAEAjRkAAAIACx4AAAEAjRkAAAEAjRkAAAEAjRkAAAIAORUAAAEAjxAAAAEAjxAAAAIAORUAAAEAjxAAAAIARxUAAAEAjxAAAAIAqxAAAAMAOh4AAAQAPx4AAAEAjxAAAAIAChMAAAEAUx4AAAEA9xMAAAIAjxAAAAEA9xMAAAIAZR4AAAEA9xMAAAIAZR4AAAEAqxAAAAIAjxAAAAEAqxAAAAIAjxAAAAEAqxAAAAIAChMAAAEAqxAAAAIAWRkAAAMA9xgAAAEAqxAAAAIAsRIAAAMAVRkAAAQAWRkAAAUA9xgAAAYARxUAAAEAqxAAAAIAsRIAAAMAVRkAAAQAWRkAAAUA9xgAAAEAWRkAAAIA9xgAAAEAWRkAAAIA9xgAAAMACBYAAAEAWRkAAAIA9xgAAAMACBYAAAQAuhAAAAEAWRkAAAIA9xgAAAMACBYAAAQAuhAAAAUAOR8AAAEAWRkAAAIA9xgAAAMACBYAAAQAuhAAAAUAOR8AAAYAUx8AAAEAqxAAAAEAqxAAAAIAChMAAAEAjhIAAAIAqxAAAAEAjhIAAAIArRAAAAEAjhIAAAEAnRAAAAEAjhIAAAIACBYAAAEAjhIAAAEAjhIAAAIAZRYAAAEAjhIAAAIAChMAAAEAjhIAAAIAChMAAAEAjhIAAAEARxUAAAEA5R8AAAEAZRYAAAEAjxAAAAIAChMAAAEAjxAAAAIArRAAAAEAjxAAAAIAnRAAAAEAjxAAAAIARxUAAAEAjxAAAAIARxUAAAEAjxAAAAIAChMAAAEAjxAAAAIARxUAAAEAjxAAAAIARxUAAAEAjxAAAAIARxUAAAEAjxAAAAIAChMAAAEAjxAAAAIAqxAAAAEAjxAAAAIAjhIAAAEAjRkAAAIAjxAAAAEAjRkAAAIAjxAAAAEAWRkAAAIAqxAAAAEAWRkAAAIAqxAAAAEArRAAAAEArRAAAAEArRAAAAEArRAAAAEAZxUAAAEAsRIAAAIAVRkAAAEAZxUAAAEAnyAAAAIApSAAAAMARxUAAAEAjxAAAAEAqxAAAAEAjRkAAAIAqxAAAAEAnRAAAAEAjRkAAAIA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CgQSAYgCJwBYCmgAUQEAAAA8TW9kdWxlPgBVbml0eUVuZ2luZQBDb2xsaXNpb25EZXRlY3Rpb25Nb2RlAEFuaW1hdGlvbkN1bGxpbmdUeXBlAEdyYWRpZW50TW9kZQBMaW5lQWxpZ25tZW50AExpbmVUZXh0dXJlTW9kZQBQYXJ0aWNsZVN5c3RlbVNjYWxpbmdNb2RlAFBhcnRpY2xlU3lzdGVtU29ydE1vZGUAUGFydGljbGVTeXN0ZW1TaGFwZVR5cGUAV2FpdFVudGlsAFdhaXRXaGlsZQBBdWRpb0xvd1Bhc3NGaWx0ZXIAVHJhaWxSZW5kZXJlcgBVbml0eUVuZ2luZS5SZW5kZXJpbmcATGlnaHRQcm9iZVVzYWdlAEFtYmllbnRNb2RlAFN5c3RlbS5JTwBJbnZhbGlkRGF0YUV4Y2VwdGlvbgBJbnN0ZWFkAFVuaXR5RW5naW5lX01hdGVyaWFsAFN5c3RlbV9EaWFnbm9zdGljc19TdGFja1RyYWNlAFN5c3RlbV9EaWFnbm9zdGljc19TdGFja0ZyYW1lAFN5c3RlbV9EaWFnbm9zdGljc19GaWxlVmVyc2lvbkluZm8AU3lzdGVtX1JlZmxlY3Rpb25fQXNzZW1ibHkARXh0cmEAU3lzdGVtX0xpbnFfRW51bWVyYWJsZQBTeXN0ZW1fQ29sbGVjdGlvbnNfR2VuZXJpY19MaXN0XzEAU3lzdGVtX0NvbGxlY3Rpb25zX0dlbmVyaWNfUXVldWVfMQBTeXN0ZW1fQ29sbGVjdGlvbnNfR2VuZXJpY19Tb3J0ZWREaWN0aW9uYXJ5XzJfVmFsdWVDb2xsZWN0aW9uAFN5c3RlbV9Db2xsZWN0aW9uc19HZW5lcmljX0hhc2hTZXRfMQBTeXN0ZW1fQ29sbGVjdGlvbnNfR2VuZXJpY19MaW5rZWRMaXN0XzEAU3lzdGVtX0NvbGxlY3Rpb25zX0lEaWN0aW9uYXJ5AFN5c3RlbV9EYXRlVGltZQBTeXN0ZW1fQ29sbGVjdGlvbnNfR2VuZXJpY19Tb3J0ZWRMaXN0XzIAU3lzdGVtX0d1aWQAU3lzdGVtX1RpbWVTcGFuAFN5c3RlbV9NYXRoAFN5c3RlbV9OdWxsYWJsZV8xAFN5c3RlbV9TdHJpbmcAU3lzdGVtX0lPX1BhdGgAU3lzdGVtX0lPX0RpcmVjdG9yeQBTeXN0ZW1fSU9fU3RyZWFtAFN5c3RlbV9SZWZsZWN0aW9uX0Fzc2VtYmx5VGl0bGVBdHRyaWJ1dGUAU3lzdGVtX1RleHRfU3RyaW5nQnVpbGRlcgBTeXN0ZW1fVGV4dF9SZWd1bGFyRXhwcmVzc2lvbnNfUmVnZXgAU3lzdGVtX1NlY3VyaXR5X0NyeXB0b2dyYXBoeV9IYXNoQWxnb3JpdGhtAFN5c3RlbV9VcmkAVW5pdHlFbmdpbmVfVmVjdG9yMwBVbml0eUVuZ2luZV9WZWN0b3I0AFVuaXR5RW5naW5lX1ZlY3RvcjIAVW5pdHlFbmdpbmVfTWF0aGYAVW5pdHlFbmdpbmVfUXVhdGVybmlvbgBVbml0eUVuZ2luZV9Db2xvcgBVbml0eUVuZ2luZV9SZWN0AFVuaXR5RW5naW5lX1BsYW5lAFVuaXR5RW5naW5lX01hdHJpeDR4NABVbml0eUVuZ2luZV9QaHlzaWNzAFVuaXR5RW5naW5lX0NvbG9yVXRpbGl0eQBVbml0eUVuZ2luZV9SZWN0VHJhbnNmb3JtAFVuaXR5RW5naW5lX1JlY3RUcmFuc2Zvcm1VdGlsaXR5AFVuaXR5RW5naW5lX0xpZ2h0AFVuaXR5RW5naW5lX0dhbWVPYmplY3QAVW5pdHlFbmdpbmVfUmlnaWRib2R5AFVuaXR5RW5naW5lX0NhbWVyYQBVbml0eUVuZ2luZV9MaW5lUmVuZGVyZXIAVW5pdHlFbmdpbmVfQ2FjaGluZwBVbml0eUVuZ2luZV9Ta2lubmVkTWVzaFJlbmRlcmVyAFVuaXR5RW5naW5lX0Fzc2V0QnVuZGxlAFVuaXR5RW5naW5lX0JvdW5kcwBVbml0eUVuZ2luZV9UcmFuc2Zvcm0AVW5pdHlFbmdpbmVfUmVuZGVyZXIAVW5pdHlFbmdpbmVfTWVzaABVbml0eUVuZ2luZV9HcmFkaWVudABVbml0eUVuZ2luZV9UZXh0dXJlAFVuaXR5RW5naW5lX1RleHR1cmUyRABVbml0eUVuZ2luZV9SZW5kZXJUZXh0dXJlAFVuaXR5RW5naW5lX0FuaW1hdGlvbgBVbml0eUVuZ2luZV9BbmltYXRpb25TdGF0ZQBVbml0eUVuZ2luZV9BdWRpb1NvdXJjZQBVbml0eUVuZ2luZV9Db2xsaWRlcgBVbml0eUVuZ2luZV9Kb2ludABVbml0eUVuZ2luZV9QYXJ0aWNsZVN5c3RlbQBVbml0eUVuZ2luZV9QYXJ0aWNsZVN5c3RlbV9NYWluTW9kdWxlAFVuaXR5RW5naW5lX1BhcnRpY2xlU3lzdGVtX1NoYXBlTW9kdWxlAFVuaXR5RW5naW5lX1BhcnRpY2xlU3lzdGVtUmVuZGVyZXIAVW5pdHlFbmdpbmVfV2hlZWxDb2xsaWRlcgBVbml0eUVuZ2luZV9XV1cAVW5pdHlFbmdpbmVfUGxheWVyUHJlZnMAVW5pdHlFbmdpbmVfUmVuZGVyU2V0dGluZ3MAVW5pdHlFbmdpbmVfU3lzdGVtSW5mbwBVbml0eUVuZ2luZV9JbnB1dABVbml0eUVuZ2luZV9HTABVbml0eUVuZ2luZV9HcmFwaGljcwBVbml0eUVuZ2luZV9HVUkAVW5pdHlFbmdpbmVfR1VJTGF5b3V0AFVuaXR5RW5naW5lX0dVSUxheW91dFV0aWxpdHkAVW5pdHlFbmdpbmVfR1VJVXRpbGl0eQBNb2R1bGVNYW5hZ2VyAEFmdGVyUGF0Y2hpbmcATW9kU291bmRzAFRlbGxQbHVnaW5zAFRvb2xiYXJDb250cm9sX05TAFRvb2xiYXJNYW5hZ2VyAFRvb2xiYXJDb250cm9sAFRDX0NsaWNrSGFuZGxlcgBDbGlja1Rocm91Z2hGaXgAQ2xpY2tUaHJ1QmxvY2tlcgBLU1BfTG9nAExvZwBMRVZFTABTcGFjZVR1eFV0aWxpdHkAV2luZG93SGVscGVyAEhhc01vZABDb25maWdOb2RlVXRpbHMAdmFsdWVfXwBEaXNjcmV0ZQBDb250aW51b3VzAENvbnRpbnVvdXNEeW5hbWljAENvbnRpbnVvdXNTcGVjdWxhdGl2ZQBBbHdheXNBbmltYXRlAEJhc2VkT25SZW5kZXJlcnMAQmFzZWRPbkNsaXBCb3VuZHMAQmFzZWRPblVzZXJCb3VuZHMAQmxlbmQARml4ZWQAUGVyY2VwdHVhbEJsZW5kAFZpZXcAVHJhbnNmb3JtWgBTdHJldGNoAFRpbGUARGlzdHJpYnV0ZVBlclNlZ21lbnQAUmVwZWF0UGVyU2VnbWVudABIaWVyYXJjaHkATG9jYWwAU2hhcGUATm9uZQBEaXN0YW5jZQBPbGRlc3RJbkZyb250AFlvdW5nZXN0SW5Gcm9udABTcGhlcmUAU3BoZXJlU2hlbGwASGVtaXNwaGVyZQBIZW1pc3BoZXJlU2hlbGwAQ29uZQBCb3gATWVzaABDb25lU2hlbGwAQ29uZVZvbHVtZQBDb25lVm9sdW1lU2hlbGwAQ2lyY2xlAENpcmNsZUVkZ2UAU2luZ2xlU2lkZWRFZGdlAE1lc2hSZW5kZXJlcgBTa2lubmVkTWVzaFJlbmRlcmVyAEJveFNoZWxsAEJveEVkZ2UARG9udXQAUmVjdGFuZ2xlAFNwcml0ZQBTcHJpdGVSZW5kZXJlcgB0ZXN0AEZ1bmNgMQBTeXN0ZW0APGN1dG9mZkZyZXF1ZW5jeT5rX19CYWNraW5nRmllbGQAPGxvd3Bhc3NSZXNvbmFuY2VRPmtfX0JhY2tpbmdGaWVsZABsaW5lAExpbmVSZW5kZXJlcgBwbGFjZXMATGlzdGAxAFN5c3RlbS5Db2xsZWN0aW9ucy5HZW5lcmljAFZlY3RvcjMAdGltZXMAbG9vawBNYXRlcmlhbABmcm9tAENvbG9yAHRvAHN0YXJ0AGVuZABsaWZlAHN0ZXAAb24APGF1dG9kZXN0cnVjdD5rX19CYWNraW5nRmllbGQAT2ZmAEJsZW5kUHJvYmVzAFVzZVByb3h5Vm9sdW1lAEN1c3RvbVByb3ZpZGVkAFNreWJveABUcmlsaWdodABGbGF0AEN1c3RvbQBrbm93bgBLZXlWYWx1ZVBhaXJgMgBBc3NlbWJseUxvYWRlcgBMb2FkZWRBc3NlbWJseQByb29tAEFueQBCaW5kaW5nRmxhZ3MAU3lzdGVtLlJlZmxlY3Rpb24AZG9uZQB3aGVuT24Ad2hlbk9mZgB3aGVuT3ZlcgB3aGVuT3V0AHdoZW5FbmFibGVkAHdoZW5EaXNhYmxlZABsZWZ0AENhbGxiYWNrAHJpZ2h0AHNjZW5lcwBBcHBsaWNhdGlvbkxhdW5jaGVyAEtTUC5VSS5TY3JlZW5zAEFwcFNjZW5lcwBwaWN0dXJlT24AcGljdHVyZU9mZgB0aXAAaXNPbgBlbmFibGVkTm93AHdhbnRlZABidXR0b24AQXBwbGljYXRpb25MYXVuY2hlckJ1dHRvbgBtb3VzZQBSZWN0AG5hbWUAbGV2ZWwAT0ZGAEVSUk9SAFdBUk5JTkcASU5GTwBERVRBSUwAVFJBQ0UAaWRzAERpY3Rpb25hcnlgMgBUAFIAQwBBAEIASwBWAEN1c3RvbVlpZWxkSW5zdHJ1Y3Rpb24ALmN0b3IASW52b2tlAENvbXBpbGVyR2VuZXJhdGVkQXR0cmlidXRlAFN5c3RlbS5SdW50aW1lLkNvbXBpbGVyU2VydmljZXMAdmFsdWUATW9ub0JlaGF2aW91cgBEZWJ1Z2dlckJyb3dzYWJsZUF0dHJpYnV0ZQBTeXN0ZW0uRGlhZ25vc3RpY3MARGVidWdnZXJCcm93c2FibGVTdGF0ZQBPYmplY3QAb3BfSW5lcXVhbGl0eQBzZXRfc3RhcnRXaWR0aABzZXRfZW5kV2lkdGgAQW5pbWF0aW9uQ3VydmUARXZhbHVhdGUAR3JhZGllbnQAc2V0X3N0YXJ0Q29sb3IAc2V0X2VuZENvbG9yAFJlbmRlcmVyAHNldF9tYXRlcmlhbABDbGVhcgBzZXRfcG9zaXRpb25Db3VudABvcF9FcXVhbGl0eQBHYW1lT2JqZWN0AEFkZENvbXBvbmVudABzZXRfdXNlV29ybGRTcGFjZQBDb21wb25lbnQAZ2V0X3RyYW5zZm9ybQBUcmFuc2Zvcm0AZ2V0X3Bvc2l0aW9uAFRpbWUAZ2V0X3RpbWUAZ2V0X0NvdW50AFJlbW92ZUF0AGdldF9JdGVtAG9wX1N1YnRyYWN0aW9uAGdldF9tYWduaXR1ZGUASW5zZXJ0AFNldFBvc2l0aW9uAHNldF9lbmFibGVkAGdldF9nYW1lT2JqZWN0AERlc3Ryb3kAU3lzdGVtRXhjZXB0aW9uAG0AZQBFeGNlcHRpb24AcwBTaGFkZXIARmluZAB0AG4AU3RhY2tGcmFtZQBmAFR5cGUAR2V0VHlwZUZyb21IYW5kbGUAUnVudGltZVR5cGVIYW5kbGUAR2V0TWV0aG9kAE1ldGhvZEluZm8AU3RyaW5nAEVtcHR5AHBhdGgARmlsZVZlcnNpb25JbmZvAEZvcm1hdHRlclNlcnZpY2VzAFN5c3RlbS5SdW50aW1lLlNlcmlhbGl6YXRpb24AR2V0VW5pbml0aWFsaXplZE9iamVjdABJRW51bWVyYXRvcmAxAGxvYWRlZEFzc2VtYmxpZXMATG9hZGVkQXNzZW1ieUxpc3QAR2V0RW51bWVyYXRvcgBnZXRfQ3VycmVudABnZXRfcGF0aABBZGQASUVudW1lcmF0b3IAU3lzdGVtLkNvbGxlY3Rpb25zAE1vdmVOZXh0AElEaXNwb3NhYmxlAERpc3Bvc2UAaW5mbwBFbnVtZXJhdG9yAGdldF9LZXkAUmVmZXJlbmNlRXF1YWxzAGdldF9WYWx1ZQBnZXRfYXNzZW1ibHkAQXNzZW1ibHkAR2V0TmFtZQBBc3NlbWJseU5hbWUAZ2V0X1ZlcnNpb24AVmVyc2lvbgBUb1N0cmluZwBnZXRfTWFqb3IAZ2V0X01pbm9yAGdldF9CdWlsZABhAENvbmNhdABJbnZhbGlkT3BlcmF0aW9uRXhjZXB0aW9uAHgASW50MzIASUVudW1lcmFibGVgMQBGdW5jYDIAaQBBcmd1bWVudE91dE9mUmFuZ2VFeGNlcHRpb24Ab3RoZXIARGVidWdnZXJIaWRkZW5BdHRyaWJ1dGUAYgA8VW5pb24+Y19fSXRlcmF0b3IwYDEAPHNlZW4+X18wAEhhc2hTZXRgMQAkbG9jdmFyMAA8eD5fXzEAJGxvY3ZhcjEAPHg+X18yACRjdXJyZW50ACRkaXNwb3NpbmcAJFBDADxFeGNlcHQ+Y19fSXRlcmF0b3IxYDEAPEludGVyc2VjdD5jX19JdGVyYXRvcjJgMQA8bGVmdD5fXzAAUmV2ZXJzZQA8V2hlcmU+Y19fSXRlcmF0b3IzYDEAPGk+X18wAEZ1bmNgMwA8U2VsZWN0TWFueT5jX19JdGVyYXRvcjRgMgA8eT5fXzIAZwA8U2VsZWN0TWFueT5jX19JdGVyYXRvcjVgMwA8WmlwPmNfX0l0ZXJhdG9yNmAzAEVxdWFsaXR5Q29tcGFyZXJgMQBnZXRfRGVmYXVsdABFcXVhbHMAc2lkZQBDb21wYXJlcmAxAENvbXBhcmUATm90U3VwcG9ydGVkRXhjZXB0aW9uAElFbnVtZXJhYmxlAFN5c3RlbS5Db2xsZWN0aW9ucy5HZW5lcmljLklFbnVtZXJhYmxlPFQ+LkdldEVudW1lcmF0b3IASW50ZXJsb2NrZWQAU3lzdGVtLlRocmVhZGluZwBDb21wYXJlRXhjaGFuZ2UAUmVtb3ZlAFN5c3RlbS5Db2xsZWN0aW9ucy5HZW5lcmljLklFbnVtZXJhYmxlPFI+LkdldEVudW1lcmF0b3IAPD5fX0ZpbmFsbHkwAGwAUHJlZGljYXRlYDEAYwBJQ29tcGFyZXJgMQBxAFF1ZXVlYDEAVG9BcnJheQB2AFNvcnRlZERpY3Rpb25hcnlgMgBWYWx1ZUNvbGxlY3Rpb24APEludGVyc2VjdFdpdGg+Y19fQW5vblN0b3JleTBgMQBvADw+bV9fMABSZW1vdmVXaGVyZQBDb250YWlucwBub2RlAExpbmtlZExpc3RgMQBnZXRfTGFzdABMaW5rZWRMaXN0Tm9kZWAxAEFkZExhc3QAZ2V0X0ZpcnN0AGQAQXJyYXlMaXN0AERpY3Rpb25hcnlFbnRyeQBJRGljdGlvbmFyeUVudW1lcmF0b3IASURpY3Rpb25hcnkARGF0ZVRpbWUAUGFyc2UASUZvcm1hdFByb3ZpZGVyAHAAUGFyc2VFeGFjdABEYXRlVGltZVN0eWxlcwBTeXN0ZW0uR2xvYmFsaXphdGlvbgBUcnlQYXJzZQBnZXRfTm93AGdldF9EYXRlAFRvVW5pdmVyc2FsVGltZQBBZGRTZWNvbmRzAFNvcnRlZExpc3RgMgBHdWlkAHNraXAAU3RhY2tUcmFjZQBmaWxlcwBUaW1lU3BhbgBnZXRfVGlja3MATWF0aABFeHAAVmFsdWVUeXBlAE51bGxhYmxlYDEAZ2V0X0hhc1ZhbHVlAGFueUNhc2UAZ2V0X0xlbmd0aABTdWJzdHJpbmcAYnkAbWF4AFNwbGl0AFN0cmluZ1NwbGl0T3B0aW9ucwBDaGFyAHNldF9JdGVtAFBhdGgAR2V0RXh0ZW5zaW9uAEdldFRlbXBQYXRoAEdldFJhbmRvbUZpbGVOYW1lAENvbWJpbmUARmlsZQBXcml0ZUFsbFRleHQAQWRkUmFuZ2UAcGF0dGVybgBEaXJlY3RvcnkAR2V0RGlyZWN0b3JpZXMAU2VhcmNoT3B0aW9uAEdldEZpbGVzAEdldExhc3RXcml0ZVRpbWUAQ3JlYXRlRGlyZWN0b3J5AERpcmVjdG9yeUluZm8AR2V0RmlsZU5hbWUATW92ZQBEZWxldGUAQnl0ZQBTdHJlYW0AV3JpdGUAUmVhZABzdHJpY3QAR2V0VHlwZQBUeXBlTG9hZEV4Y2VwdGlvbgBCb29sZWFuAFN0cmluZ0J1aWxkZXIAU3lzdGVtLlRleHQAQXBwZW5kAFNpbmdsZQBEb3VibGUAUmVnZXgAU3lzdGVtLlRleHQuUmVndWxhckV4cHJlc3Npb25zAE1hdGNoAElzTWF0Y2gAUmVwbGFjZQBoAE1lbW9yeVN0cmVhbQBIYXNoQWxnb3JpdGhtAFN5c3RlbS5TZWN1cml0eS5DcnlwdG9ncmFwaHkAQ29tcHV0ZUhhc2gAb3BfTXVsdGlwbHkAb3BfQWRkaXRpb24AeQB6AHcAVmVjdG9yNABtb3N0AFNxcnQAVmVjdG9yMgBNaW4ATWF4AEFjb3MAUXVhdGVybmlvbgByAHNldF93aWR0aABzZXRfaGVpZ2h0AHNldF94AHNldF95AENyb3NzAFBsYW5lAGdldF9ub3JtYWwAUmF5AGdldF96ZXJvAFJheWNhc3QARG90AE1hdHJpeDR4NABTZXRDb2x1bW4AR2V0Q29sdW1uAHJvdwBjb2x1bW4AR2V0Um93AGZvdgBhc3BlY3QAbmVhcgBmYXIAVGFuAFBoeXNpY3MAbGF5ZXJzAGhpdABSYXljYXN0SGl0AHNpemUAZ2V0X29yaWdpbgBnZXRfZGlyZWN0aW9uAFNwaGVyZUNhc3QAT3ZlcmxhcFNwaGVyZQBDb2xsaWRlcgBsaXN0AGhhbGYAUXVlcnlUcmlnZ2VySW50ZXJhY3Rpb24AaWdub3JlAFJlY3RUcmFuc2Zvcm0AZ2V0X2FuY2hvcmVkUG9zaXRpb24AZ2V0X2xvY2FsUG9zaXRpb24AUmVjdFRyYW5zZm9ybVV0aWxpdHkAU2NyZWVuUG9pbnRUb0xvY2FsUG9pbnRJblJlY3RhbmdsZQBDYW1lcmEAZ2V0X3JlY3QAZ2V0X3gAZ2V0X3kAZ2V0X3dpZHRoAGdldF9oZWlnaHQAU2NlbmVNYW5hZ2VyAFVuaXR5RW5naW5lLlNjZW5lTWFuYWdlbWVudABHZXRBY3RpdmVTY2VuZQBTY2VuZQBSaWdpZGJvZHkAZ2V0X3JvdGF0aW9uAEFkZEZvcmNlAEZvcmNlTW9kZQBBZGRUb3JxdWUATW92ZVJvdGF0aW9uAHNldF9yb3RhdGlvbgBzZXRfcG9zaXRpb24AZ2V0X25lYXJDbGlwUGxhbmUAc2V0X25lYXJDbGlwUGxhbmUAZ2V0X2ZhckNsaXBQbGFuZQBzZXRfZmFyQ2xpcFBsYW5lAGdldF9maWVsZE9mVmlldwBzZXRfZmllbGRPZlZpZXcAZ2V0X2RlcHRoAHNldF9kZXB0aABnZXRfY3VsbGluZ01hc2sAc2V0X2N1bGxpbmdNYXNrAGdldF9jbGVhckZsYWdzAENhbWVyYUNsZWFyRmxhZ3MAc2V0X2NsZWFyRmxhZ3MAZ2V0X2RlcHRoVGV4dHVyZU1vZGUARGVwdGhUZXh0dXJlTW9kZQBzZXRfZGVwdGhUZXh0dXJlTW9kZQBnZXRfb3J0aG9ncmFwaGljU2l6ZQBzZXRfb3J0aG9ncmFwaGljU2l6ZQBnZXRfcGl4ZWxXaWR0aABnZXRfcGl4ZWxIZWlnaHQAU2NyZWVuUG9pbnRUb1JheQBnZXRfcG9zaXRpb25Db3VudABnZXRfc2hhcmVkTWVzaABnZXRfdmVydGljZXMAc2V0X3ZlcnRpY2VzAGdldF9ub3JtYWxzAHNldF9ub3JtYWxzAGdldF91dgBzZXRfdXYAZ2V0X3RyaWFuZ2xlcwBzZXRfdHJpYW5nbGVzAEFzc2V0QnVuZGxlAEV4aXN0cwBSZWFkQWxsQnl0ZXMATG9hZEZyb21NZW1vcnkAQm91bmRzAGdldF9zaXplAHNldF9zaXplAHUAb2ZmAGdldF9lbmFibGVkAGdldF9zaGFyZWRNYXRlcmlhbHMAc2V0X2NvbG9ycwBwYXJ0AGJvdW5kcwBTZXRUcmlhbmdsZXMAbWVzaABzZXRfdGFuZ2VudHMAawBnZXRfYWxwaGFLZXlzAEdyYWRpZW50QWxwaGFLZXkAU2V0S2V5cwBHcmFkaWVudENvbG9yS2V5AGdldF9jb2xvcktleXMAVGV4dHVyZQBzZXRfd3JhcE1vZGUAVGV4dHVyZVdyYXBNb2RlAEltYWdlQ29udmVyc2lvbgBMb2FkSW1hZ2UAVGV4dHVyZTJEAFJlaW5pdGlhbGl6ZQBTZXRQaXhlbHMAR2V0UGl4ZWxzAFJlbmRlclRleHR1cmUAUmVuZGVyVGV4dHVyZUZvcm1hdABydwBSZW5kZXJUZXh0dXJlUmVhZFdyaXRlAGFhAHNldF9hbnRpQWxpYXNpbmcAZ2V0X2FjdGl2ZQBzZXRfYWN0aXZlAFJlbGVhc2UAQW5pbWF0aW9uU3RhdGUAQW5pbWF0aW9uAHNldF90aW1lAGdldF93ZWlnaHQAQXVkaW9Tb3VyY2UAUGxheQBnZXRfc2hhcmVkTWF0ZXJpYWwAUGh5c2ljTWF0ZXJpYWwAagBXV1cAZ2V0X2J5dGVzADw+Zl9fc3dpdGNoJG1hcDAAVG9Mb3dlcgBnZXRfQ2hhcnMAU3RhcnRzV2l0aABUcnlHZXRWYWx1ZQBJbnB1dABHZXRLZXlEb3duAEtleUNvZGUAR2V0S2V5VXAAR2V0S2V5AGdldF9pbnB1dFN0cmluZwBHZXRNb3VzZUJ1dHRvbkRvd24AR2V0TW91c2VCdXR0b24AR0wAVmVydGV4MwBUZXhDb29yZDMAZGVwdGgAY29sb3IATXVsdE1hdHJpeABHVUkARHJhd1RleHR1cmUAR1VJQ29udGVudABCdXR0b24AR1VJU3R5bGUAZ2V0X3NraW4AR1VJU2tpbgBnZXRfYnV0dG9uAFJlcGVhdEJ1dHRvbgBnZXRfYm94AFRleHRGaWVsZABpZABnZXRfd2luZG93AFdpbmRvdwBXaW5kb3dGdW5jdGlvbgBhdABpbnNpZGUAZ2V0X2hvcml6b250YWxTY3JvbGxiYXIAZ2V0X3ZlcnRpY2FsU2Nyb2xsYmFyAGdldF9zY3JvbGxWaWV3AEJlZ2luU2Nyb2xsVmlldwBHVUlMYXlvdXQATGFiZWwAR1VJTGF5b3V0T3B0aW9uAFdpZHRoAEhlaWdodABUZXh0QXJlYQBnZXRfbm9uZQBHVUlMYXlvdXRVdGlsaXR5AEdldFJlY3QAYW5nbGUAZ2V0X21hdHJpeABFdWxlcgBUUlMAc2V0X21hdHJpeABLU1BBZGRvbgBTdGFydHVwAExvYWRpbmdTeXN0ZW0ATG9hZGluZ1NjcmVlbgBnZXRfSW5zdGFuY2UAbG9hZGVycwBHYW1lRGF0YWJhc2UARG9udERlc3Ryb3lPbkxvYWQAY2hhbm5lbHMAcmF0ZQBBdWRpb0NsaXAAQ3JlYXRlAFNldERhdGEAc2V0X25hbWUAZGF0YWJhc2VBdWRpbwBEZWJ1ZwBnZXRfQXNzZW1ibHkAZ2V0X25hbWUAR2V0VHlwZXMAZ2V0X0lzR2VuZXJpY1R5cGVEZWZpbml0aW9uAEZpbmRPYmplY3RzT2ZUeXBlAGtpbmQARW1wdHlUeXBlcwBCaW5kZXIAUGFyYW1ldGVyTW9kaWZpZXIATWV0aG9kQmFzZQBTdGFydENvcm91dGluZQBDb3JvdXRpbmUAZ2V0X0lubmVyRXhjZXB0aW9uAExvZ0V4Y2VwdGlvbgBvYmplY3QAbWV0aG9kAGNhbGxiYWNrAHJlc3VsdABzcGFjZQBibGl6enkAc3RvY2sAbm9uZQBzZXQAcGljdHVyZQBHZXRUZXh0dXJlAHdoZXJlAGxhcmdlAHNtYWxsAGxhcmdlT24AbGFyZ2VPZmYAc21hbGxPbgBzbWFsbE9mZgBvdmVyAGhvdmVyT3V0AGVuYWJsZQBkaXNhYmxlAHRleHQAb25MZWZ0AG9uUmlnaHQAb25MZWZ0Q2xpY2sAb25SaWdodENsaWNrAFNldFRleHR1cmUAUmVhZHkAQWRkTW9kQXBwbGljYXRpb24AU2V0VHJ1ZQBEaXNhYmxlAEVuYWJsZQB0ZWxsAFNldEZhbHNlAFJlbW92ZU1vZEFwcGxpY2F0aW9uAFBhcmFtQXJyYXlBdHRyaWJ1dGUATG9nV2FybmluZwBMb2dFcnJvcgBFeHRlbnNpb25BdHRyaWJ1dGUAa2V5AENvbmZpZ05vZGUASGFzVmFsdWUAR2V0VmFsdWUARW51bQBnZXRfa2VlcFdhaXRpbmcAZ2V0X2N1dG9mZkZyZXF1ZW5jeQBzZXRfY3V0b2ZmRnJlcXVlbmN5AGdldF9sb3dwYXNzUmVzb25hbmNlUQBzZXRfbG93cGFzc1Jlc29uYW5jZVEAZ2V0X3N0YXJ0V2lkdGgAZ2V0X2VuZFdpZHRoAHNldF93aWR0aEN1cnZlAHNldF9jb2xvckdyYWRpZW50AGdldF93aWR0aE11bHRpcGxpZXIAc2V0X3dpZHRoTXVsdGlwbGllcgBnZXRfbWluVmVydGV4RGlzdGFuY2UAc2V0X21pblZlcnRleERpc3RhbmNlAGdldF9hdXRvZGVzdHJ1Y3QAc2V0X2F1dG9kZXN0cnVjdABnZXRfZW1pdHRpbmcAc2V0X2VtaXR0aW5nAGdldF9zdGFydENvbG9yAGdldF9lbmRDb2xvcgBnZXRfbWF0ZXJpYWwAc2V0X3NoYXJlZE1hdGVyaWFsAExhdGVVcGRhdGUAT25EaXNhYmxlAE9uRW5hYmxlAE9uRGVzdHJveQBOZXcAR2V0RnJhbWUAR2V0RmlsZUxpbmVOdW1iZXIAR2V0VmVyc2lvbkluZm8AT2YAZ2V0X0ZpbGVWZXJzaW9uAGdldF9Qcm9kdWN0VmVyc2lvbgBnZXRfRmlsZU1ham9yUGFydABnZXRfRmlsZU1pbm9yUGFydABnZXRfRmlsZUJ1aWxkUGFydABnZXRfUHJvZHVjdE1ham9yUGFydABnZXRfUHJvZHVjdE5hbWUAZ2V0X0xlZ2FsQ29weXJpZ2h0AC5jY3RvcgBnZXRfTG9jYXRpb24AZ2V0X0NvZGVCYXNlAE1hbnkAQXNFbnVtZXJhYmxlAFJlcGVhdABSYW5nZQBTaW5nbGVPckRlZmF1bHQARmlyc3QARmlyc3RPckRlZmF1bHQATGFzdABMYXN0T3JEZWZhdWx0AEVsZW1lbnRBdABFbGVtZW50QXRPckRlZmF1bHQARGVmYXVsdElmRW1wdHkAVW5pb24ARXhjZXB0AEludGVyc2VjdABXaGVyZQBTZWxlY3RNYW55AFppcABTZXF1ZW5jZUVxdWFsAEFnZ3JlZ2F0ZQBDb3VudABUb0RpY3Rpb25hcnkAQmVzdABTdW0AQXZlcmFnZQBTeXN0ZW0uQ29sbGVjdGlvbnMuR2VuZXJpYy5JRW51bWVyYXRvcjxUPi5nZXRfQ3VycmVudABTeXN0ZW0uQ29sbGVjdGlvbnMuSUVudW1lcmF0b3IuZ2V0X0N1cnJlbnQAUmVzZXQAU3lzdGVtLkNvbGxlY3Rpb25zLklFbnVtZXJhYmxlLkdldEVudW1lcmF0b3IAU3lzdGVtLkNvbGxlY3Rpb25zLkdlbmVyaWMuSUVudW1lcmF0b3I8Uj4uZ2V0X0N1cnJlbnQAVHJ1ZUZvckFsbABGaW5kTGFzdEluZGV4AEZpbmRMYXN0AEJpbmFyeVNlYXJjaABFeGNlcHRXaXRoAEludGVyc2VjdFdpdGgAU2V0RXF1YWxzAElzU3VwZXJzZXRPZgBBZGRBZnRlcgBBZGRGaXJzdABSZW1vdmVMYXN0AGdldF9LZXlzAElDb2xsZWN0aW9uAGdldF9Ub2RheQBnZXRfVXRjTm93AEFkZEhvdXJzAEFkZE1pbnV0ZXMAZ2V0X0ZyYW1lQ291bnQAR2V0RnJhbWVzAER1cmF0aW9uAGdldF9EYXlzAFRhbmgAR2V0VmFsdWVPckRlZmF1bHQAQ3VsdHVyZUluZm8ARW5kc1dpdGgASGFzRXh0ZW5zaW9uAEdldFRlbXBGaWxlTmFtZQBCb3RoAEdldEZpbGVTeXN0ZW1FbnRyaWVzAENvcHlUbwBnZXRfVGl0bGUAQXNzZW1ibHlUaXRsZUF0dHJpYnV0ZQBFc2NhcGVVcmlTdHJpbmcATGVycFVuY2xhbXBlZABTZXQATW92ZVRvd2FyZHMAQW5nbGUAZ2V0X25vcm1hbGl6ZWQAZ2V0X2Rpc3RhbmNlAHNldF9kaXN0YW5jZQBzZXRfbm9ybWFsAEdldERpc3RhbmNlVG9Qb2ludABHZXRTaWRlAENsb3Nlc3RQb2ludE9uUGxhbmUAUGFydABTY2FsZQBUcmFuc2xhdGUAZ2V0X3RyYW5zcG9zZQBQZXJzcGVjdGl2ZQBPcnRobwBMaW5lY2FzdABDaGVja1NwaGVyZQBPdmVybGFwU3BoZXJlTm9uQWxsb2MAT3ZlcmxhcEJveABCb3hDYXN0AENhcHN1bGVDYXN0AE92ZXJsYXBDYXBzdWxlAElnbm9yZUxheWVyQ29sbGlzaW9uAFR3bwBUb0h0bWxTdHJpbmdSR0JBAGdldF9hbmNob3JlZFBvc2l0aW9uM0QAUmVjdGFuZ2xlQ29udGFpbnNTY3JlZW5Qb2ludABzZXRfY29sb3JUZW1wZXJhdHVyZQBMaWdodABzZXRfdXNlQ29sb3JUZW1wZXJhdHVyZQBnZXRfc2NlbmUAQWRkUmVsYXRpdmVGb3JjZQBBZGRSZWxhdGl2ZVRvcnF1ZQBzZXRfY29sbGlzaW9uRGV0ZWN0aW9uTW9kZQBTbGVlcABDb3B5RnJvbQBWaWV3cG9ydFBvaW50VG9SYXkAZ2V0X2JhY2tncm91bmRDb2xvcgBzZXRfYWxsb3dNU0FBAHNldF9yZW5kZXJpbmdQYXRoAFJlbmRlcmluZ1BhdGgAU2V0UG9zaXRpb25zAFNldFdpZHRoAFNldENvbG9ycwBTZXRWZXJ0ZXhDb3VudABzZXRfdGV4dHVyZU1vZGUAc2V0X2FsaWdubWVudABzZXRfbG9vcABDbGVhckNhY2hlAEJha2VNZXNoAEdldEFsbExvYWRlZEFzc2V0QnVuZGxlcwBMb2FkRnJvbUZpbGUARXhwYW5kAFNwYWNlAHNldF9saWdodFByb2JlVXNhZ2UAc2V0X2ZvcmNlUmVuZGVyaW5nT2ZmAGdldF9mb3JjZVJlbmRlcmluZ09mZgBnZXRfcmVjZWl2ZVNoYWRvd3MAR2V0U2hhcmVkTWF0ZXJpYWxzAGdldF9pc1JlYWRhYmxlAEdldFZlcnRpY2VzAFVwbG9hZE1lc2hEYXRhAFJlY2FsY3VsYXRlVGFuZ2VudHMAc2V0X21vZGUAc2V0X2NvbG9yS2V5cwBzZXRfYWxwaGFLZXlzAHNldF93cmFwTW9kZVUAc2V0X3dyYXBNb2RlVgBSZXNpemUAR2V0VGVtcG9yYXJ5AFJlbGVhc2VUZW1wb3JhcnkAc2V0X2lzUG93ZXJPZlR3bwBzZXRfY3VsbGluZ1R5cGUAUmVtb3ZlQ2xpcABSZXdpbmQAc2V0X21pbkRpc3RhbmNlAGdldF9taW5EaXN0YW5jZQBzZXRfcHJpb3JpdHkAc2V0X2J5cGFzc0VmZmVjdHMAc2V0X2J5cGFzc1JldmVyYlpvbmVzAFVuUGF1c2UAZ2V0X2N1cnJlbnRUb3JxdWUASm9pbnQAUGFydGljbGVTeXN0ZW0ATWFpbk1vZHVsZQBzZXRfbWF4UGFydGljbGVzAHNldF9zY2FsaW5nTW9kZQBzZXRfZ3Jhdml0eU1vZGlmaWVyAE1pbk1heEN1cnZlAHNldF9zdGFydFJvdGF0aW9uAHNldF9zdGFydFJvdGF0aW9uM0QAc2V0X3N0YXJ0Um90YXRpb25YAHNldF9zdGFydFJvdGF0aW9uWQBzZXRfc3RhcnRSb3RhdGlvbloAU2hhcGVNb2R1bGUAc2V0X3NoYXBlVHlwZQBzZXRfYW5nbGUAc2V0X3NvcnRNb2RlAFBhcnRpY2xlU3lzdGVtUmVuZGVyZXIAc2V0X21lc2gAc2V0X2JyYWtlVG9ycXVlAFdoZWVsQ29sbGlkZXIATG9hZEltYWdlSW50b1RleHR1cmUAU2F2ZQBnZXRfYW1iaWVudE1vZGUAZ2V0X3N1cHBvcnRzQ29tcHV0ZVNoYWRlcnMAQ29kZQBnZXRfYW55S2V5RG93bgBnZXRfYW55S2V5AFZlcnRleABUZXhDb29yZDIAVGV4Q29vcmQAc2V0X21vZGVsdmlldwBTZXRSZW5kZXJUYXJnZXQAZ2V0X2NvbnRlbnRDb2xvcgBNb2RhbFdpbmRvdwBNYXhXaWR0aABNYXhIZWlnaHQAUm90YXRlQXJvdW5kUGl2b3QAU2NhbGVBcm91bmRQaXZvdABBd2FrZQBSb29tAElzUmVhZHkAUHJvZ3Jlc3NUaXRsZQBQcm9ncmVzc0ZyYWN0aW9uAFN0YXJ0TG9hZABUZWxsAGdldF9Ub29sYmFyQXZhaWxhYmxlAFJlZ2lzdGVyTW9kAEJsaXp6eUFjdGl2ZQBTdG9ja0FjdGl2ZQBMb2FkSW1hZ2VGcm9tRmlsZQBQaWN0dXJlAEFkZFRvQWxsVG9vbGJhcnMAQWRkTGVmdFJpZ2h0Q2xpY2tDYWxsYmFja3MAUnVuAFR1cm5lZE9uAFR1cm5lZE9mZgBPdmVyAE91dABXYXNFbmFibGVkAFdhc0Rpc2FibGVkAFNob3cAVXBkYXRlAGdldF9FbmFibGVkAHNldF9FbmFibGVkAFNldEVuYWJsZWQAQmVnaW5JbnZva2UASUFzeW5jUmVzdWx0AEFzeW5jQ2FsbGJhY2sARW5kSW52b2tlAE11bHRpY2FzdERlbGVnYXRlAEdVSUxheW91dFdpbmRvdwBHVUlXaW5kb3cAU2V0TGV2ZWwASW5mbwBEZXRhaWwAVHJhY2UAV2FybmluZwBFcnJvcgBOZXh0V2luZG93SWQAaGFzTW9kAFNhZmVMb2FkAGtlZXBXYWl0aW5nAGN1dG9mZkZyZXF1ZW5jeQBsb3dwYXNzUmVzb25hbmNlUQB0aW1lAHN0YXJ0V2lkdGgAZW5kV2lkdGgAd2lkdGhDdXJ2ZQBjb2xvckdyYWRpZW50AHdpZHRoTXVsdGlwbGllcgBtaW5WZXJ0ZXhEaXN0YW5jZQBhdXRvZGVzdHJ1Y3QAZW1pdHRpbmcAc3RhcnRDb2xvcgBlbmRDb2xvcgBtYXRlcmlhbABzaGFyZWRNYXRlcmlhbABUb29sYmFyQXZhaWxhYmxlAEVuYWJsZWQAU3lzdGVtLkNvbGxlY3Rpb25zLkdlbmVyaWMuSUVudW1lcmF0b3I8VD4uQ3VycmVudABTeXN0ZW0uQ29sbGVjdGlvbnMuSUVudW1lcmF0b3IuQ3VycmVudABTeXN0ZW0uQ29sbGVjdGlvbnMuR2VuZXJpYy5JRW51bWVyYXRvcjxSPi5DdXJyZW50AFJ1bnRpbWVDb21wYXRpYmlsaXR5QXR0cmlidXRlAG1zY29ybGliAFN5c3RlbS5Db3JlAE1vZHVsZU1hbmFnZXIuZGxsAAAAAAt0AHIAYQBpAGwAAClUAGgAZQAgAGQAYQB0AGEAIABpAHMAIABkAGEAbQBhAGcAZQBkAC4AAC1LAFMAUAAvAFAAYQByAHQAaQBjAGwAZQBzAC8AQQBkAGQAaQB0AGkAdgBlAAARVABvAFMAdAByAGkAbgBnAAAPZgBpAGwAZQA6AC8ALwAAO1MAZQBxAHUAZQBuAGMAZQAgAGMAbwBuAHQAYQBpAG4AcwAgAG4AbwAgAGUAbABlAG0AZQBuAHQAcwAAT1MAZQBxAHUAZQBuAGMAZQAgAGMAbwBuAHQAYQBpAG4AcwAgAG0AbwByAGUAIAB0AGgAYQBuACAAbwBuAGUAIABlAGwAZQBtAGUAbgB0AAALaQBuAGQAZQB4AAAHbgBvACAAAAMlAAAHJQAyADUAAAMgAAAHJQAyADAAAAMiAAAHJQAyADIAAAM8AAAHJQAzAEMAAAM+AAAHJQAzAEUAAAVYADIAAA1tAG8AdQBzAGUAIAAAC3MAcABhAGMAZQAADXIAZQB0AHUAcgBuAAALZQBuAHQAZQByAAANZQBzAGMAYQBwAGUAAAd0AGEAYgAAE2IAYQBjAGsAcwBwAGEAYwBlAAANZABlAGwAZQB0AGUAAAV1AHAAAAlkAG8AdwBuAAAJbABlAGYAdAAAC3IAaQBnAGgAdAAAFWwAZQBmAHQAIABzAGgAaQBmAHQAABdyAGkAZwBoAHQAIABzAGgAaQBmAHQAABNsAGUAZgB0ACAAYwB0AHIAbAAAFXIAaQBnAGgAdAAgAGMAdAByAGwAABFsAGUAZgB0ACAAYQBsAHQAABNyAGkAZwBoAHQAIABhAGwAdAAAG00AbwBkAHUAbABlAE0AYQBuAGEAZwBlAHIAACFTAHQAYQByAHQAaQBuAGcAIABwAGwAdQBnAGkAbgBzAABJWwBNAG8AZAB1AGwAZQBNAGEAbgBhAGcAZQByAF0AIABUAGgAZQAgAGYAaQBsAGUAcwAgAGEAcgBlACAAbABvAGEAZABlAGQAAAdLAFMAUAAAK00AbwBkAHUAbABlAE0AYQBuAGEAZwBlAHIAUABvAHMAdABMAG8AYQBkAAAJLgBwAG4AZwAACS4AagBwAGcAAAkuAGcAaQBmAAAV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CQACAhKAjRKAjQYgARKBhQ4GIAESgZUOBCABAg4FIAIODg4EIAAdBQYgAR0FHQUHAAIRERERDAUAAgwMDAUgAgEMDAUAAg0NDQcgAgERERERBAAAEREIIAICEYGxEAwHAAIMEREREQ8gBAERgaERgaERgaERgaEHIAIBCBGBoQYgARGBoQgIAAMCEREREQwJAAQCEREREQwIDAAEAhEREREQEYG9DA0ABQIREREREBGBvQwIDgAGAhERDBEREBGBvQwICgADHRKBwRERDAgFAAIICAgNAAQdEoHBEREMCBGBxQQgAQ4OBwAEDg4ODg4FIAARgaUGIAMBDAwMEAAEAhKByRGBpRKB0RARgaUEIAARPQUAABGB2QUgABGBqQkAAhEREYGpEREIIAIBERERgeEGIAEBEYGpBSABARERBSAAEYHlBiABARGB5QUgABGB6QYgAQERgekHIAERgbEREQUgABKB7QUgAB0REQYgAQEdEREGIAAdEYGlByABAR0RgaUEIAAdCAUgAQEdCAQAAQIOBQABHQUOBwABEoH1HQUGFRINARIVBSAAHRIVBhUSDQERGQYgAQEdERkFFRINAQgGIAIBHQgIByABAR0RgaEGIAAdEYH9CyACAR0RggEdEYH9BiAAHRGCAQYgAQERggkIAAICEoIRHQUFIAICCAgLIAYBCAgICB0RGQgKIAUdERkICAgICAYgAwEICAgJIAQBCAgIEYIZDCAFAQgICBGCGRGCHQUAABKCFQYAAQESghUFIAASgi0EIAEDCAYAAgIOEAgGFRJBAg4ICCACAhMAEBMBBgABAhGCOQQAAQIIBgADAQwMDAYAAQERgbUIAAIBET0SggUGIAEBEoIFCwADAhE9EoJFEoJJBQAAEoJNBSAAEoJJCwADARE9EoJFEoJJCQADDhE9DhKCSQ4ABRE9CBE9EoJRDhKCSRAABRE9CBE9EoJREoJFEoJJFwAIEYGlET0RgaURPQICEoJJEoJJEoJJDQADARKCRRKCSR0SglkGAAESglkMCAACAg4dEoJZCAACDg4dEoJZBQAAEoJJDQAEET0MDBKCSR0SglkFAAARgbULAAIRgbURgbURgbUIAAMRgakMDAwMAAMRgbURERGBqRERByACARGCZQIJAQD/////AQAABQAAEoJtCAYVEg0BEoJpBxUSDQESgmkFCgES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DAwHAAICEREREQQHARERCAADAhEREREICwADAhEREREQEYG9DAAEAhEREREQEYG9CA0ABQIRgbEMEBGBvQwIDAAEAhGBsQwQEYG9DAkABAIRgbEMDAgFBwERgb0HAAMCEREMCAsABAgREQwdEoHBCAgHAx0SgcEICBEABR0SgcEREREREYGpCBGBxRUACAIREREREREQEYG9EYGpDAgRgcUTAAgCEREREQwRERARgb0MCBGBxQ8ABR0SgcERERERDAgRgcUGAAMBCAgCBAABDgwFAAEOERkHAAERERKByQcHAhGBpRERCQACAhKByRGBpQwAAwISgckRgaUSgdEHBwIRgaURPQcAAgESgqkMBwACARKCqQIHAAERgdkSaQgAAgESgd0REQsAAwESgd0RERGB4QkAAgESgd0RgakIAAIBEoHdEQgGAAEBEoHdCQACARKB0RKB0QoAAhGBsRKB0RERBwABERkSgdEHAAIBEoHRAgkAAgESgdERgq0IAAIBEgkdEREEBwIICAcAAwESCQwMCQADARIJERkRGQYAAgESCQgGAAIBEgkMBwACARIJEl0HAAIBEgkSYQcAAgESCREYBwACARIJERQGAAIBEgkCBgABERkSCQMAAAIJAAIBEoHxEoHtBQcBEoHtCgAAFRKAzQESgfUGAAESgfUOCAACARARgfkMCQADARJxEREScQsABQEScQwMDBGCsQcAAgESZRE4BgACARJlAgUAAQISZQsAAgESZRUSDQESFQYAAQISge0MAAIBEoHtFRINARERDAACARKB7RUSDQERGQ0ABAESge0VEg0BCAgCBwACARKB7QIGAAEBEoHtLQcXHRERHRERHRGBpR0RER0RER0ICAgICBEREREMDAwMDBEREREdEYGhCBERDAcAAgESYREQCQACARJhHRGCAQkAAgESYR0Rgf0JAAIBEoIFEYIJCAADAhKCEQgIDQAGARKCEQgICAgdERkMAAUdERkSghEICAgIBwACEoIVCAgIAAMSghUICAgLAAQSghUICAgRghkOAAUSghUICAgRghkRgh0PAAYSghUICAgRghkRgh0IBQcBEoIVBwACARKCFQIIAAIBEoIlEQwHAAIBEoIlDgYAAQESgiULBwMSgiESgK0SgLEGAAECEoIhBwACARKCKQwGAAEMEoIpBwACARKCKQgHAAIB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cgBvAGQAdQBjAHQATgBhAG0AZQAAAAAAIAAAACgAAgABAFAAcgBvAGQAdQBjAHQAVgBlAHIAcwBpAG8AbgAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAEADAAAAIA5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="; // extras/Extras.cs, compiled
+    const BUILD = { functions: 119663, types: 1502, stack: 0, errorKind: 3053912 };
+    const HELPERS = { init: 1953, initClass: 94165, newObject: 1666, newArray: 1959, box: 1968, isInst: 1967, badCast: 1972, nullError: 1973, rangeError: 1975, raise: 1964, raiseAgain: 1306, findFace: 1367, gridArray: 1960 };
+    let on = false, files = [], fits = false, result = null, lastError = 0, environment = null, ready = null;
+    let sounds = []; // [{ name, buffer }], unpacked sounds of mods
+    const gameReady = new Promise((done) => { ready = done; });
+    const METADATA = "/Il2CppData/Metadata/global-metadata.dat";
+
+    // --- 1. the game's file while it arrives: returns the bytes that can go on
+    function opener() {
+      let held = new Uint8Array(0), done = false;
+      return (piece) => {
+        if (done) return piece;
+        const all = new Uint8Array(held.length + piece.length); all.set(held); all.set(piece, held.length); held = all;
+        let p = 8; const parts = [all.subarray(0, 8)], size = (at) => { let v = 0, s = 1, q = at, b; do { if (q >= all.length) return null; b = all[q++]; v += (b & 127) * s; s *= 128; } while (b & 128); return [v, q]; };
+        let functions = 0, types = 0;
+        while (p < all.length) {
+          const id = all[p], n = size(p + 1); if (!n || n[1] + n[0] > all.length) return new Uint8Array(0);
+          const from = n[1], to = from + n[0], count = size(from);
+          if (id === 1) types = count[0];
+          if (id === 3) functions = count[0];
+          if (id === 4) { // table: kind, "has an end", smallest, largest
+            const copy = all.slice(p, to), low = size(count[1] + 2), high = low[1] - p; for (let k = high; k < copy.length; k++) copy[k] = k < copy.length - 1 ? 0xff : 0x7f; parts.push(copy);
+          } else if (id === 7) {
+            fits = functions === BUILD.functions && types === BUILD.types;
+            if (fits) {
+              const more = []; for (const [name, index] of Object.entries(HELPERS)) { const s = "kw_" + name; more.push(s.length, ...new TextEncoder().encode(s), 0); leb(more, index); } more.push(5, ...new TextEncoder().encode("kw_sp"), 3, BUILD.stack);
+              const body = []; leb(body, count[0] + Object.keys(HELPERS).length + 1); const head = [7]; leb(head, body.length + (to - count[1]) + more.length);
+              parts.push(Uint8Array.from(head), Uint8Array.from(body), all.subarray(count[1], to), Uint8Array.from(more));
+            } else parts.push(all.subarray(p, to));
+            parts.push(all.subarray(to)); done = true; held = null;
+            const out = new Uint8Array(parts.reduce((s, x) => s + x.length, 0)); let q = 0; for (const x of parts) { out.set(x, q); q += x.length; } return out;
+          } else parts.push(all.subarray(p, to));
+          p = to;
+        }
+        return new Uint8Array(0);
+      };
+    }
+    // The game throws its errors through the browser. Remember which one came last.
+    function watchErrors(imports) {
+      const env = { ...imports.env }, { __cxa_throw: thrown, __resumeException: again, __cxa_begin_catch: begin } = env;
+      env.__cxa_throw = (p, t, d) => { lastError = p; if (debug) tell(p); return thrown(p, t, d); };
+      env.__resumeException = (record) => { lastError = gameModule.HEAPU32[record >>> 2]; return again(record); };
+      env.__cxa_begin_catch = (record) => { lastError = 0; return begin(record); };
+      environment = env;
+      return { ...imports, env };
+    }
+    // To find mistakes: localStorage.kspwebDebug = "1" shows the way to every error.
+    const debug = (() => { try { return localStorage.getItem("kspwebDebug") === "1"; } catch (_) { return false; } })();
+    function tell(p) {
+      try {
+        const error = gameModule.HEAPU32[p >>> 2], way = (new Error().stack || "").split("\n").slice(3).map((l) => (/at (?:async )?(.+?) \(wasm/.exec(l) || /wasm-function(\[\d+\])/.exec(l) || [])[1]).filter(Boolean);
+        console.warn("[KSPWeb Fixes] error " + Game.classOf(error).name + ": " + Game.stringOf(gameModule.HEAPU32[(error + 16) >>> 2]) + "\n  " + way.slice(0, 40).join(" < "));
+      } catch (_) { /* only a helper */ }
+    }
+    // For a plugin's "catch": which error is flying by? 0: not one of the game's.
+    const caught = () => {
+      const p = lastError, heap = gameModule.HEAPU32; lastError = 0;
+      if (!p || heap[(p - 12) >>> 2] !== BUILD.errorKind) return 0;
+      const error = heap[p >>> 2], record = gameModule.asm.malloc(8) >>> 0; // the game's own way to end an error
+      gameModule.HEAPU32[record >>> 2] = p; gameModule.HEAPU32[(record + 4) >>> 2] = 0;
+      environment.__cxa_begin_catch(record); environment.__cxa_end_catch();
+      return error;
+    };
+
+    // Asks a plugin something. After an error the game goes on without an answer.
+    function ask(self, run, otherwise) {
+      const asm = gameModule.asm, top = asm.kw_sp.value;
+      try { return run(asm.__indirect_function_table); } catch (err) {
+        asm.kw_sp.value = top; const error = caught(); if (!error) throw err;
+        log("plugins: " + Game.classOf(self).name + " gave no answer: " + Game.classOf(error).name + " " + Game.stringOf(gameModule.HEAPU32[(error + 16) >>> 2]));
+        return otherwise();
+      }
+    }
+    const safeText = (place, self, info) => ask(self, (t) => t.get(place)(self, info), () => { const slot = result.registered[0].nothing; gameModule.asm.kw_init(slot); return gameModule.HEAPU32[slot >>> 2]; });
+    const safeNumber = (place, self, x, when, info) => ask(self, (t) => t.get(place)(self, x, when, info), () => 0);
+
+    // --- 2. before the game starts
+    async function prepare(m, mods) {
+      if (!on) return;
+      m.addRunDependency("kspweb-plugins");
+      try {
+        files = files.concat(await mods);
+        if (!files.length) return;
+        note("Translating plugins...", 0);
+        const game = await gameReady;
+        if (!fits) throw new Error("the game was updated, so plugins need an update too");
+        let file = null; while (!(file = findFile(METADATA)) || !file.contents || !file.usedBytes) await new Promise((r) => setTimeout(r, 20));
+        const started = performance.now(), times = [], lap = (what) => times.push(what + " " + Math.round(performance.now() - started));
+        const x = game.exports, bytes = () => new Uint8Array(x.memory.buffer), table = x.__indirect_function_table;
+        const known = World(file.contents.slice(0, file.usedBytes), bytes().slice(0, 6 << 20));
+        // Some famous mods are already built into the port.
+        files = files.filter(({ file, dll }) => {
+          const t = dll.t("TypeDef"); let twice = 0; for (let n = 2; n <= t.rows; n++) { const space = t.space(n), d = known.byName.get((space ? space + "." : "") + t.name(n)); if (d) twice++; }
+          if (twice * 2 > t.rows) { log("plugins: " + dll.name + " is already part of the game"); return false; }
+          return true;
+        });
+        if (!files.length) return;
+        files.push({ file: "ModuleManager.4.2.3.dll", dll: Dll.read(Uint8Array.from(atob(EXTRAS), (c) => c.charCodeAt(0))), extra: true });
+        lap("tables");
+        const machine = { table: table.length, bytes, alloc: (n) => { const at = x.malloc(n) >>> 0; if (!at) throw new Error("no memory left for plugins"); return at; } };
+        const link = (world) => Linker(world, files, machine, { debug: (where, err) => console.warn("[KSPWeb Fixes] plugin code:", where, err) });
+        try { result = link(known); } catch (err) {
+          // One broken file should not take the others with it. Leave out those that can't even be read.
+          const fresh = () => World(file.contents.slice(0, file.usedBytes), bytes().slice(0, 6 << 20)), count = files.length;
+          files = files.filter((f) => {
+            try { PluginClasses(fresh(), [f]).check(); return true; } catch (why) { log("plugins: " + f.file + " is broken: " + why.message); return false; }
+          });
+          if (files.length === count) throw err;
+          note("Some plugins are broken and were left out.", 10);
+          result = link(fresh());
+        }
+        lap("translated");
+        const g = { memory: x.memory, table, sp: x.kw_sp, caught, safeText, safeNumber };
+        for (const n of Object.keys(HELPERS)) g[n] = x["kw_" + n];
+        table.grow(result.table);
+        result.instance = (await WebAssembly.instantiate(result.wasm, { g })).instance;
+        file.contents = result.metadata; file.usedBytes = result.metadata.length;
+        log("plugins: " + (files.length - 1) + " linked into the game, " + result.compiler.functions.length + " functions, " + Math.round(performance.now() - started) + " ms (" + times.join(", ") + ")");
+        for (const p of result.problems) log("plugins: " + p.plugin + ": " + p.what);
+        for (const [what, who] of result.notes) log("plugins: " + what + " (" + [...who].slice(0, 3).join(", ") + (who.size > 3 ? " and " + (who.size - 3) + " more" : "") + ")");
+      } catch (err) {
+        result = null; console.error("[KSPWeb Fixes] plugins failed, the game starts without them:", err); note("The plugins could not be used: " + err.message, 15);
+      } finally { m.removeRunDependency("kspweb-plugins"); }
+    }
+    // Plugins look for their files in "/GameData", the port keeps them in "/ksp/GameData".
+    function showFiles() {
+      if (!result || findFile("/GameData") || !findFile("/ksp/GameData")) return;
+      gameModule.FS_createPath("/", "GameData", true, true);
+      findFile("/").contents.GameData.mounted = { root: findFile("/ksp/GameData") };
+    }
+
+    // --- 3. the game goes through its list of mods: add ours
+    function register() {
+      if (!result) return;
+      const asm = gameModule.asm, table = asm.__indirect_function_table, code = (type, name, count) => table.get(result.world.byName.get(type).methods.find((m) => m.name === name && m.count === count).code);
+      const open = (slot) => { asm.kw_init(slot); return gameModule.HEAPU32[slot >>> 2]; };
+      const known = new Map();
+      for (const p of result.registered) {
+        const type = code("System.Type", "GetTypeFromHandle", 1)(open(p.any) + 16, 0), assembly = code("System.RuntimeType", "get_Assembly", 0)(type, 0);
+        code("AssemblyLoader", "RegisterCompiledAssembly", 6)(assembly, open(p.title), open(p.title), ...p.version, 0);
+        known.set(assembly, p);
+      }
+      // The port guesses the names and places from the title. Plugins look for their files with these.
+      const fields = (type) => Object.fromEntries(result.world.byName.get(type).fields.map((f) => [f.name, f.offset])), heap = () => gameModule.HEAPU32, get = (at, offset) => heap()[(at + offset) >>> 2];
+      const F = fields("AssemblyLoader/LoadedAssembly"), list = get(get(Game.cls("AssemblyLoader").at, 92) + fields("AssemblyLoader").loadedAssemblies, 0), items = get(list, fields("AssemblyLoader/LoadedAssembyList").assemblies);
+      for (let k = 0; k < get(items, 12); k++) {
+        const one = get(get(items, 8) + 16, 4 * k), p = known.get(get(one, F["<assembly>k__BackingField"])); if (!p) continue;
+        for (const [name, text] of [["name", p.title], ["dllName", p.title], ["url", p.url], ["path", p.path]]) heap()[(one + F["<" + name + ">k__BackingField"]) >>> 2] = open(text);
+      }
+      log("plugins: " + (result.registered.length - 1) + " registered with the game");
+    }
+    // --- 4. the files are loaded, the parts are next: hand over the sounds of mods
+    function addSounds() {
+      if (!result || !sounds.length) return;
+      const asm = gameModule.asm, table = asm.__indirect_function_table, code = (name) => table.get(result.compiler.functions.find((f) => f.name === "ModSounds." + name).place);
+      const newText = table.get(result.world.byName.get("System.String").methods.find((m) => m.name === "FastAllocateString" && m.count === 1).code);
+      for (const { name, buffer } of sounds) {
+        const n = buffer.numberOfChannels, at = (code("Room")(buffer.length * n, 0) + 16) >>> 2, out = gameModule.HEAPF32;
+        for (let c = 0; c < n; c++) { const from = buffer.getChannelData(c); for (let k = 0; k < from.length; k++) out[at + k * n + c] = from[k]; }
+        const text = newText(name.length, 0); for (let k = 0; k < name.length; k++) gameModule.HEAPU16[((text + 12) >>> 1) + k] = name.charCodeAt(k);
+        code("Add")(text, n, buffer.sampleRate, 0);
+      }
+      log("plugins: " + sounds.length + " sounds of mods added"); sounds = [];
+    }
+    return {
+      register, showFiles, addSounds,
+      set sounds(list) { sounds = list; },
+      get on() { return on; }, get result() { return result; },
+      decide() { on = on || (pluginsOn() && !stockOnly() && localStorage.getItem("kspwebMods") === "1"); }, // has to be known before the game downloads
+      use(list) { files = list.map((f) => ({ file: f.file, dll: Dll.read(f.bytes) })); on = files.length > 0; }, // for tests
+      opener, watchErrors, prepare, started: (instance) => ready(instance),
+    };
+  })();
 
   // The catalog's packs hold their models in a smaller form: positions as 16-bit
   // steps, directions as bytes, triangles as differences. This turns one back into
@@ -2139,7 +4161,7 @@
   // Land on a planet or moon, aim an engine at the ground and push the whole world.
   // The rules for thrust and crashes are ported from Celestial Body Mover by Clayel
   // (MIT license, https://github.com/Clayell/CelestialBodyMover). The original is a
-  // C# plugin, which cannot run in this port, so this calls the same functions of
+  // C# plugin. This works with plugins switched off, and calls the same functions of
   // the game from JavaScript. The original license:
   //
   // MIT License
@@ -3826,10 +5848,12 @@
 
   // Parts are loaded before the menu shows up, so this needs a fresh start.
   function stockChoice() {
-    const before = stockOnly(), box = el("input", { type: "checkbox", checked: before, onchange: () => { setStockOnly(box.checked); again.hidden = !gameModule || box.checked === before; } });
+    const before = [stockOnly(), pluginsOn()], changed = () => { again.hidden = !gameModule || (stock.checked === before[0] && plugins.checked === before[1]); };
+    const stock = el("input", { type: "checkbox", checked: before[0], onchange: () => { setStockOnly(stock.checked); changed(); } });
+    const plugins = el("input", { type: "checkbox", checked: before[1], onchange: () => { setPlugins(plugins.checked); changed(); } });
     const again = el("div", { hidden: true }, el("p", { className: "kw-small", textContent: "This counts from the next start. Save your flight first." }),
       el("div", { className: "kw-buttons" }, el("button", { textContent: "Restart the game", onclick: () => location.reload() })));
-    return el("div", {}, el("label", { className: "kw-check" }, box, "Stock parts only (loads faster)"), again);
+    return el("div", {}, el("label", { className: "kw-check" }, stock, "Stock parts only (loads faster)"), el("label", { className: "kw-check" }, plugins, "Run plugins (loads slower)"), again);
   }
 
   let graphicsWindow = null, openedWithTab = false;
