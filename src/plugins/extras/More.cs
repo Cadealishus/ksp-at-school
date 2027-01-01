@@ -33,7 +33,27 @@ namespace System.Collections
     }
 }
 // Two small helper mods that others expect to be installed. If the real ones are there, those are used.
-namespace Shabby { public static class Shabby { public static Shader FindShader(string name) { foreach (UnityEngine.Object o in Resources.FindObjectsOfTypeAll(typeof(Shader))) if (((Shader)o).name == name) return (Shader)o; return Shader.Find(name); } } }
+namespace Shabby
+{
+    public static class Shabby
+    {
+        static Dictionary<string, Shader> own;
+        // The shaders in the .shab files of mods, and then those of the game.
+        public static Shader FindShader(string name)
+        {
+            if (own == null)
+            {
+                own = new Dictionary<string, Shader>();
+                foreach (string file in Directory.GetFiles(KSPUtil.ApplicationRootPath + "GameData", "*.shab", SearchOption.AllDirectories))
+                    try { AssetBundle b = Extra.UnityEngine_AssetBundle.Open(File.ReadAllBytes(file)); if (b != null) foreach (UnityEngine.Object o in Extra.UnityEngine_AssetBundle.LoadAllAssets(b, typeof(Shader))) own[((Shader)o).name] = (Shader)o; }
+                    catch (Exception e) { Debug.LogException(e); }
+            }
+            Shader s; if (own.TryGetValue(name, out s) && s != null && s.isSupported) return s;
+            foreach (UnityEngine.Object o in Resources.FindObjectsOfTypeAll(typeof(Shader))) if (((Shader)o).name == name) return (Shader)o;
+            return Shader.Find(name);
+        }
+    }
+}
 namespace ROUtils { public class DragCubeTool : MonoBehaviour { public static DragCubeTool UpdateDragCubes(Part p, string shape, bool others) { return null; } public static DragCubeTool UpdateDragCubes(Part p) { return null; } } }
 namespace Extra
 {

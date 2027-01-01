@@ -48,7 +48,11 @@ namespace UnityEngine {
 public class KSPAddon : Attribute { public enum Startup { Instantly = -1 } public KSPAddon(Startup s, bool once) { } }
 public class LoadingSystem : UnityEngine.MonoBehaviour { public virtual bool IsReady() { return false; } public virtual string ProgressTitle() { return ""; } public virtual float ProgressFraction() { return 0; } public virtual void StartLoad() { } }
 public class LoadingScreen : UnityEngine.MonoBehaviour { public static LoadingScreen Instance { get { return null; } } public List<LoadingSystem> loaders; }
-public class GameDatabase : LoadingSystem { public List<UnityEngine.AudioClip> databaseAudio; public static GameDatabase Instance { get { return null; } } public UnityEngine.Texture2D GetTexture(string path, bool normal) { return null; } }
+public class PartResourceLibrary : UnityEngine.MonoBehaviour { public static PartResourceLibrary Instance { get { return null; } } public void LoadDefinitions() { } }
+public class PartUpgradeHandler { public void FillUpgrades() { } }
+public class PartUpgradeManager : UnityEngine.MonoBehaviour { public static PartUpgradeHandler Handler { get { return null; } } }
+namespace Experience { public class ExperienceSystemConfig { public void LoadTraitConfigs() { } } }
+public class GameDatabase : LoadingSystem { public Experience.ExperienceSystemConfig ExperienceConfigs { get { return null; } } public List<UnityEngine.AudioClip> databaseAudio; public static GameDatabase Instance { get { return null; } } public UnityEngine.Texture2D GetTexture(string path, bool normal) { return null; } }
 public class ConfigNode { public bool HasValue(string n) { return false; } public string GetValue(string n) { return null; } }
 public delegate void Callback();
 namespace KSP.UI.Screens {

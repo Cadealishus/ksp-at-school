@@ -37,3 +37,8 @@ namespace UnityEngine
   public struct AnimatorStateInfo { } public class Animator : Behaviour { }
 }
 public class Part : UnityEngine.MonoBehaviour { }
+namespace UnityEngine {
+  public enum TextureFormat { DXT1 = 10, DXT5 = 12 }
+  public partial class Texture2D { public Texture2D(int w, int h, TextureFormat f, bool mips) { } public void LoadRawTextureData(byte[] data) { } public void Apply(bool mips, bool done) { } }
+}
+public class KSPUtil { public static string ApplicationRootPath { get { return null; } } }

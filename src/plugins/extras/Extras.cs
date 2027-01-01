@@ -100,7 +100,7 @@ namespace Instead
     // On a desktop, "file://" addresses can be read at once, and mods count on it. Here the game would wait forever, so their files are read directly.
     public static partial class UnityEngine_WWW
     {
-        class Local { public byte[] data; public string path; }
+        class Local { public byte[] data; public string path; public AssetBundle bundle; }
         static readonly Dictionary<WWW, Local> files = new Dictionary<WWW, Local>();
         public static WWW New(string url)
         {
@@ -118,7 +118,8 @@ namespace Instead
         public static string get_text(WWW w) { Local f; return Mine(w, out f) ? f.data == null ? "" : System.Text.Encoding.UTF8.GetString(f.data) : w.text; }
         public static Texture2D get_texture(WWW w) { Local f; if (!Mine(w, out f)) return w.texture; Texture2D t = new Texture2D(2, 2); if (f.data != null) ImageConversion.LoadImage(t, f.data); return t; }
         public static void LoadImageIntoTexture(WWW w, Texture2D t) { ImageConversion.LoadImage(t, get_bytes(w)); }
-        public static AssetBundle get_assetBundle(WWW w) { return Extra.UnityEngine_AssetBundle.Open(get_bytes(w)); }
+        // some plugins ask twice, and the same file can be open only once
+        public static AssetBundle get_assetBundle(WWW w) { Local f; if (!Mine(w, out f)) return Extra.UnityEngine_AssetBundle.Open(w.bytes); return f.bundle != null ? f.bundle : f.bundle = Extra.UnityEngine_AssetBundle.Open(f.data); }
         public static AudioClip GetAudioClip(WWW w)
         {
             Local f; if (!Mine(w, out f)) return w.GetAudioClip();
@@ -704,6 +705,10 @@ namespace ModuleManager
         public override void StartLoad()
         {
             Debug.Log("[ModuleManager] The files are loaded");
+            // The game read these lists before the files of mods were there. ModuleManager has it read them again, and so do we.
+            try { PartResourceLibrary.Instance.LoadDefinitions(); } catch (Exception e) { Debug.LogException(e); }
+            try { GameDatabase.Instance.ExperienceConfigs.LoadTraitConfigs(); } catch (Exception e) { Debug.LogException(e); }
+            try { PartUpgradeManager.Handler.FillUpgrades(); } catch (Exception e) { Debug.LogException(e); }
             System.Reflection.Assembly game = typeof(GameDatabase).Assembly;
             foreach (AssemblyLoader.LoadedAssembly a in AssemblyLoader.loadedAssemblies)
             {

@@ -190,6 +190,12 @@
     let h = v.getUint32(12, true), w = v.getUint32(16, true), mips = v.getUint32(28, true), skip = 0;
     const size = () => Math.max(1, (w + 3) >> 2) * Math.max(1, (h + 3) >> 2) * block;
     if (!block) return bytes;
+    if ((w % 4 || h % 4) && bytes.length >= 128 + size()) { // a browser wants the size in fours. The file is stored in fours anyway, it just doesn't say so.
+      const out = bytes.slice(0, 128 + size()), o = new DataView(out.buffer);
+      o.setUint32(12, (h + 3) & ~3, true); o.setUint32(16, (w + 3) & ~3, true); o.setUint32(20, size(), true); o.setUint32(28, 1, true);
+      o.setUint32(8, v.getUint32(8, true) & ~0x20000, true); o.setUint32(108, v.getUint32(108, true) & ~0x400008, true); // "has no smaller versions": those no longer fit
+      return out;
+    }
     while (times-- > 0 && mips > 1 && Math.min(w, h) > 128) { skip += size(); w >>= 1; h >>= 1; mips--; }
     if (!skip) return bytes;
     const out = new Uint8Array(bytes.length - skip);

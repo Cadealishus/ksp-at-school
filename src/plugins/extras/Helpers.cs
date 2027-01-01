@@ -23,13 +23,24 @@ namespace ToolbarControl_NS
         public static bool StockActive(string space, bool? set = null) { return true; }
         public static bool LoadImageFromFile(ref Texture2D picture, string path)
         {
-            foreach (string end in new string[] { "", ".png", ".jpg", ".gif" }) if (File.Exists(path + end)) { if (picture == null) picture = new Texture2D(2, 2); return ImageConversion.LoadImage(picture, File.ReadAllBytes(path + end)); }
+            foreach (string end in new string[] { "", ".png", ".jpg", ".gif", ".dds" })
+            {
+                if (!File.Exists(path + end)) continue;
+                byte[] file = File.ReadAllBytes(path + end); if (file.Length > 128 && file[0] == 'D' && file[1] == 'D' && file[2] == 'S') return LoadDds(ref picture, file);
+                if (picture == null) picture = new Texture2D(2, 2); return ImageConversion.LoadImage(picture, file);
+            }
             return false;
+        }
+        static bool LoadDds(ref Texture2D picture, byte[] file)
+        {
+            int h = BitConverter.ToInt32(file, 12), w = BitConverter.ToInt32(file, 16), code = BitConverter.ToInt32(file, 84); bool small = code == 0x31545844; if (!small && code != 0x35545844) return false;
+            byte[] data = new byte[(w + 3) / 4 * ((h + 3) / 4) * (small ? 8 : 16)]; if (file.Length < 128 + data.Length) return false;
+            Array.Copy(file, 128, data, 0, data.Length); picture = new Texture2D((w + 3) / 4 * 4, (h + 3) / 4 * 4, small ? TextureFormat.DXT1 : TextureFormat.DXT5, false); picture.LoadRawTextureData(data); picture.Apply(false, false); return true;
         }
         static Texture Picture(string path)
         {
             Texture2D t = GameDatabase.Instance.GetTexture(path, false); if (t != null) return t;
-            return LoadImageFromFile(ref t, "/GameData/" + path) ? t : new Texture2D(38, 38);
+            return LoadImageFromFile(ref t, KSPUtil.ApplicationRootPath + "GameData/" + path) ? t : new Texture2D(38, 38);
         }
 
         public void AddToAllToolbars(TC_ClickHandler on, TC_ClickHandler off, ApplicationLauncher.AppScenes where, string space, string id, string large, string small, string tip = "") { Add(on, off, where, large, large, tip); }
