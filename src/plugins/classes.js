@@ -124,9 +124,16 @@
       const make = name === ".ctor", first = Array.from({ length: d.genericCount }, (_, k) => holder("mvar", k)), rest = Array.from({ length: sig.generic || 0 }, (_, k) => holder("mvar", d.genericCount + k));
       const me = d.genericCount ? named(d, first) : d.fullName === "System.String" ? simple("string") : named(d), want = [...(sig.self && !make ? [d.isStruct ? of("ref", me) : me] : []), ...sig.params.map((q) => fill(q, first, rest))];
       const m = home.methods.find((q) => q.name === (make ? "New" : name) && q.genericCount === first.length + rest.length && q.params.length === want.length && q.params.every((x, k) => x === want[k]));
-      return m ? { owner: named(home), m, margs: owner.args || [], before: owner.args || [], extra: true, makes: make } : null;
+      return m ? { owner: named(home), m, margs: owner.args || [], before: owner.args || [], extra: true, makes: make, onStruct: sig.self && d.isStruct } : null; // a delegate can hold any of these, but not the address of a struct
     }
     function findField(owner, name) { for (const c of chain(owner)) { const d = c.def || world.defOf(c), f = d && d.fields.find((q) => q.name === name); if (f) return { owner: c, f }; } return null; }
+    // Small "get_X" and "set_X" functions were often left out of the game, while the field behind them is still there.
+    function findBehind(owner, name, sig) {
+      const q = /^([gs])et_(.)(.*)$/.exec(name), get = q && q[1] === "g"; if (!q || !sig.self || sig.generic || sig.params.length !== (get ? 0 : 1)) return null;
+      const want = get ? sig.returns : sig.params[0], low = q[2].toLowerCase() + q[3], X = q[2] + q[3];
+      for (const n of ["m_" + X, "m_" + X[0].toUpperCase() + X.slice(1), "m_" + low, "_" + low, low, `<${X}>k__BackingField`]) { const r = findField(owner, n); if (r && !r.f.static && (r.owner.def || world.defOf(r.owner)).game && r.f.type === want) return { ...r, get }; }
+      return null;
+    }
     // token -> { owner, m } or { owner, f }, both with the placeholders of the class they are written in
     function member(p, token) {
       if (p.members.has(token)) return p.members.get(token);
@@ -146,7 +153,7 @@
           const better = p.extra ? null : findExtra(owner, name, sig, "Instead.");
           const m = better || (owner.def && owner.def.missing) ? null : findMethod(owner, name, sig);
           const other = better || (m || (owner.def && owner.def.missing) ? null : findExtra(owner, name, sig));
-          v = m ? { ...m, margs: [], wanted: sig.returns } : other || { missing: (owner.def || world.defOf(owner) || { fullName: owner.k }).fullName + "." + name + "(" + sig.params.map(show).join(", ") + ")", owner, sig };
+          v = m ? { ...m, margs: [], wanted: sig.returns } : other || { missing: (owner.def || world.defOf(owner) || { fullName: owner.k }).fullName + "." + name + "(" + sig.params.map(show).join(", ") + ")", owner, sig, behind: owner.def && owner.def.missing ? null : findBehind(owner, name, sig) };
           break;
         }
         default: throw new Error("unknown token " + token.toString(16));

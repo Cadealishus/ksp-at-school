@@ -49,7 +49,7 @@ const readModel = (bytes) => {
   }
   function object(parent) {
     const o = { name: string(), parent, position: floats(3), turn: floats(4), scale: floats(3), children: [], wears: [], mesh: null };
-    if (version < 3) skip(4);
+    if (version < 3 && view.getUint32(p, true) > 31) skip(4); // some old files have something here, others go on with the first piece
     while (p < bytes.length) {
       const type = int();
       if (type === 1) break;

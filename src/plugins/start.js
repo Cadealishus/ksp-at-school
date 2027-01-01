@@ -105,7 +105,7 @@
         // Some famous mods are already built into the port.
         files = files.filter(({ file, dll }) => {
           const t = dll.t("TypeDef"); let twice = 0; for (let n = 2; n <= t.rows; n++) { const space = t.space(n), d = known.byName.get((space ? space + "." : "") + t.name(n)); if (d) twice++; }
-          if (twice * 2 > t.rows) { log("plugins: " + dll.name + " is already part of the game"); return false; }
+          if (twice * 2 > t.rows || known.images.some((i) => i.name.replace(/\.dll$/, "") === dll.name)) { log("plugins: " + dll.name + " is already part of the game"); return false; }
           return true;
         });
         if (!files.length) return;
@@ -129,12 +129,28 @@
         table.grow(result.table);
         result.instance = (await WebAssembly.instantiate(result.wasm, { g })).instance;
         file.contents = result.metadata; file.usedBytes = result.metadata.length;
+        // Unity's own list of files with scripts. What is in it can be used by the windows in asset bundles.
+        const list = findFile("/ScriptingAssemblies.json"), names = JSON.parse(new TextDecoder().decode(list.contents.slice(0, list.usedBytes)));
+        for (const f of files) { names.names.push(f.dll.name + ".dll"); names.types.push(16); }
+        setContent(list, new TextEncoder().encode(JSON.stringify(names)));
+        serveFiles();
         log("plugins: " + (files.length - 1) + " linked into the game, " + result.compiler.functions.length + " functions, " + Math.round(performance.now() - started) + " ms (" + times.join(", ") + ")");
         for (const p of result.problems) log("plugins: " + p.plugin + ": " + p.what);
         for (const [what, who] of result.notes) log("plugins: " + what + " (" + [...who].slice(0, 3).join(", ") + (who.size > 3 ? " and " + (who.size - 3) + " more" : "") + ")");
       } catch (err) {
         result = null; console.error("[KSPWeb Fixes] plugins failed, the game starts without them:", err); note("The plugins could not be used: " + err.message, 15);
       } finally { m.removeRunDependency("kspweb-plugins"); }
+    }
+    // Plugins may also ask for a file like for a web page: "file:///ksp/GameData/..."
+    function serveFiles() {
+      const ask = window.fetch;
+      window.fetch = function (what, how) {
+        const url = String((what && what.url) || what);
+        if (!url.startsWith("file:")) return ask.apply(this, arguments);
+        let path = new URL(url.replace(/^file:\/*/, "file:///")).pathname; try { path = decodeURIComponent(path); } catch (_) { /* a real % */ } // this also follows the ".." in it
+        const file = findFile(path.replace(/^\/GameData\//, "/ksp/GameData/")), bytes = file && file.contents && file.contents.slice(0, file.usedBytes);
+        return Promise.resolve(bytes ? new Response(bytes, { status: 200, headers: { "Content-Length": String(bytes.length), "Content-Type": "application/octet-stream" } }) : new Response(null, { status: 404 }));
+      };
     }
     // Plugins look for their files in "/GameData", the port keeps them in "/ksp/GameData".
     function showFiles() {

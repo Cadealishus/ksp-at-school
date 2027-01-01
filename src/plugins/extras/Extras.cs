@@ -75,16 +75,69 @@ namespace System.IO { public class InvalidDataException : SystemException { publ
 // These are used although the game has the function too, because plugins need a little more from it.
 namespace Instead
 {
-    public static class UnityEngine_Material
+    public static partial class UnityEngine_Material
     {
-        // Mods bring their own shaders in files that only work on a desktop. Then something that glows has to do.
-        public static Material New(Shader s) { return new Material(s != null ? s : Shader.Find("KSP/Particles/Additive")); }
+        // Some mods bring shaders that only work on Windows. Then the game's own one of that name, or something that glows, has to do.
+        public static Material New(Shader s)
+        {
+            if (s != null && !s.isSupported) { Shader own = Shader.Find(s.name); s = own != null && own.isSupported ? own : null; }
+            return new Material(s != null ? s : Shader.Find("KSP/Particles/Additive"));
+        }
     }
+    public static partial class UnityEngine_AssetBundle
+    {
+        public static AssetBundle LoadFromMemory(byte[] file) { return Extra.UnityEngine_AssetBundle.Open(file); }
+        public static UnityEngine.Object LoadAsset(AssetBundle b, string n) { UnityEngine.Object o = b.LoadAsset(n); Extra.UnityEngine_AssetBundle.Repair(); return o; }
+        public static UnityEngine.Object LoadAsset(AssetBundle b, string n, Type t) { UnityEngine.Object o = b.LoadAsset(n, t); Extra.UnityEngine_AssetBundle.Repair(); return o; }
+        public static T LoadAsset<T>(AssetBundle b, string n) where T : UnityEngine.Object { T o = b.LoadAsset<T>(n); Extra.UnityEngine_AssetBundle.Repair(); return o; }
+    }
+    public static class UnityEngine_AsyncOperation
+    {
+        public static bool get_isDone(AsyncOperation o) { return Extra.UnityEngine_AssetBundle.asked.ContainsKey(o) || o.isDone; }
+        public static float get_progress(AsyncOperation o) { return Extra.UnityEngine_AssetBundle.asked.ContainsKey(o) ? 1 : o.progress; }
+        public static void add_completed(AsyncOperation o, Action<AsyncOperation> f) { if (Extra.UnityEngine_AssetBundle.asked.ContainsKey(o)) f(o); else o.completed += f; }
+    }
+    // On a desktop, "file://" addresses can be read at once, and mods count on it. Here the game would wait forever, so their files are read directly.
+    public static partial class UnityEngine_WWW
+    {
+        class Local { public byte[] data; public string path; }
+        static readonly Dictionary<WWW, Local> files = new Dictionary<WWW, Local>();
+        public static WWW New(string url)
+        {
+            if (url == null || !url.StartsWith("file:")) return new WWW(url);
+            string path = Path.GetFullPath("/" + url.Substring(5).TrimStart('/').Replace("%20", " ")); WWW w = new WWW("file:///");
+            files[w] = new Local { path = path, data = File.Exists(path) ? File.ReadAllBytes(path) : null };
+            return w;
+        }
+        static bool Mine(WWW w, out Local f) { return files.TryGetValue(w, out f); }
+        public static bool get_isDone(WWW w) { Local f; return Mine(w, out f) || w.isDone; }
+        public static float get_progress(WWW w) { return get_isDone(w) ? 1 : 0; }
+        public static string get_error(WWW w) { Local f; return Mine(w, out f) ? f.data == null ? "404 Not Found" : null : w.error; }
+        public static string get_url(WWW w) { Local f; return Mine(w, out f) ? "file://" + f.path : w.url; }
+        public static byte[] get_bytes(WWW w) { Local f; return Mine(w, out f) ? f.data ?? new byte[0] : w.bytes; }
+        public static string get_text(WWW w) { Local f; return Mine(w, out f) ? f.data == null ? "" : System.Text.Encoding.UTF8.GetString(f.data) : w.text; }
+        public static Texture2D get_texture(WWW w) { Local f; if (!Mine(w, out f)) return w.texture; Texture2D t = new Texture2D(2, 2); if (f.data != null) ImageConversion.LoadImage(t, f.data); return t; }
+        public static void LoadImageIntoTexture(WWW w, Texture2D t) { ImageConversion.LoadImage(t, get_bytes(w)); }
+        public static AssetBundle get_assetBundle(WWW w) { return Extra.UnityEngine_AssetBundle.Open(get_bytes(w)); }
+        public static AudioClip GetAudioClip(WWW w)
+        {
+            Local f; if (!Mine(w, out f)) return w.GetAudioClip();
+            int from = f.path.IndexOf("GameData/"); string name = from < 0 ? "" : Path.ChangeExtension(f.path.Substring(from + 9), null);
+            foreach (AudioClip c in GameDatabase.Instance.databaseAudio) if (c != null && string.Equals(c.name, name, StringComparison.OrdinalIgnoreCase)) return c;
+            return null;
+        }
+        public static AudioClip GetAudioClip(WWW w, bool space) { return GetAudioClip(w); }
+        public static AudioClip GetAudioClip(WWW w, bool space, bool stream) { return GetAudioClip(w); }
+        public static AudioClip GetAudioClip(WWW w, bool space, bool stream, AudioType type) { return GetAudioClip(w); }
+        public static void Dispose(WWW w) { files.Remove(w); w.Dispose(); }
+    }
+    // Mods pick their files by platform. Those for Linux are the closest to a browser.
+    public static partial class UnityEngine_Application { public static RuntimePlatform get_platform() { return RuntimePlatform.LinuxPlayer; } }
     // Who called whom is not known in a browser. Plugins only ask to write it into the log.
-    public static class System_Diagnostics_StackTrace { public static System.Diagnostics.StackFrame GetFrame(System.Diagnostics.StackTrace t, int n) { return new System.Diagnostics.StackFrame(); } }
-    public static class System_Diagnostics_StackFrame { public static System.Reflection.MethodBase GetMethod(System.Diagnostics.StackFrame f) { return typeof(object).GetMethod("ToString"); } public static int GetFileLineNumber(System.Diagnostics.StackFrame f) { return 0; } public static string GetFileName(System.Diagnostics.StackFrame f) { return ""; } }
+    public static partial class System_Diagnostics_StackTrace { public static System.Diagnostics.StackFrame GetFrame(System.Diagnostics.StackTrace t, int n) { return new System.Diagnostics.StackFrame(); } }
+    public static partial class System_Diagnostics_StackFrame { public static System.Reflection.MethodBase GetMethod(System.Diagnostics.StackFrame f) { return typeof(object).GetMethod("ToString"); } public static int GetFileLineNumber(System.Diagnostics.StackFrame f) { return 0; } public static string GetFileName(System.Diagnostics.StackFrame f) { return ""; } }
     // The version written into a file: here the one of the running plugin.
-    public static class System_Diagnostics_FileVersionInfo
+    public static partial class System_Diagnostics_FileVersionInfo
     {
         static readonly List<KeyValuePair<object, AssemblyLoader.LoadedAssembly>> known = new List<KeyValuePair<object, AssemblyLoader.LoadedAssembly>>();
         public static System.Diagnostics.FileVersionInfo GetVersionInfo(string path)
@@ -103,7 +156,7 @@ namespace Instead
         public static string get_ProductName(System.Diagnostics.FileVersionInfo f) { return ""; }
         public static string get_LegalCopyright(System.Diagnostics.FileVersionInfo f) { return ""; }
     }
-    public static class System_Reflection_Assembly
+    public static partial class System_Reflection_Assembly
     {
         // Plugins look for their pictures and settings next to their own file.
         public static string get_Location(System.Reflection.Assembly a)
@@ -117,7 +170,7 @@ namespace Instead
 
 namespace Extra
 {
-    public static class System_Linq_Enumerable
+    public static partial class System_Linq_Enumerable
     {
         static Exception None() { return new InvalidOperationException("Sequence contains no elements"); }
         static Exception Many() { return new InvalidOperationException("Sequence contains more than one element"); }
@@ -193,7 +246,7 @@ namespace Extra
         public static double Average<T>(IEnumerable<T> s, Func<T, double> f) { double r = 0; int n = 0; foreach (T x in s) { r += f(x); n++; } if (n == 0) throw None(); return r / n; }
     }
 
-    public static class System_Collections_Generic_List_1
+    public static partial class System_Collections_Generic_List_1
     {
         public static bool TrueForAll<T>(List<T> l, Predicate<T> f) { for (int i = 0; i < l.Count; i++) if (!f(l[i])) return false; return true; }
         public static int FindLastIndex<T>(List<T> l, Predicate<T> f) { for (int i = l.Count - 1; i >= 0; i--) if (f(l[i])) return i; return -1; }
@@ -201,22 +254,22 @@ namespace Extra
         public static int BinarySearch<T>(List<T> l, T x) { return BinarySearch(l, x, Comparer<T>.Default); }
         public static int BinarySearch<T>(List<T> l, T x, IComparer<T> c) { int a = 0, b = l.Count - 1; while (a <= b) { int m = (a + b) >> 1, d = c.Compare(l[m], x); if (d == 0) return m; if (d < 0) a = m + 1; else b = m - 1; } return ~a; }
     }
-    public static class System_Collections_Generic_Queue_1
+    public static partial class System_Collections_Generic_Queue_1
     {
         public static bool Contains<T>(Queue<T> q, T x) { EqualityComparer<T> c = EqualityComparer<T>.Default; foreach (T y in (IEnumerable<T>)q) if (c.Equals(x, y)) return true; return false; }
         public static Queue<T>.Enumerator GetEnumerator<T>(Queue<T> q) { return (Queue<T>.Enumerator)((IEnumerable<T>)q).GetEnumerator(); }
         public static Queue<T> New<T>(int room) { return new Queue<T>(); }
         public static T[] ToArray<T>(Queue<T> q) { return new List<T>((IEnumerable<T>)q).ToArray(); }
     }
-    public static class System_Collections_Generic_SortedDictionary_2_ValueCollection { public static SortedDictionary<K, V>.ValueCollection.Enumerator GetEnumerator<K, V>(SortedDictionary<K, V>.ValueCollection v) { return (SortedDictionary<K, V>.ValueCollection.Enumerator)((IEnumerable<V>)v).GetEnumerator(); } }
-    public static class System_Collections_Generic_HashSet_1
+    public static partial class System_Collections_Generic_SortedDictionary_2_ValueCollection { public static SortedDictionary<K, V>.ValueCollection.Enumerator GetEnumerator<K, V>(SortedDictionary<K, V>.ValueCollection v) { return (SortedDictionary<K, V>.ValueCollection.Enumerator)((IEnumerable<V>)v).GetEnumerator(); } }
+    public static partial class System_Collections_Generic_HashSet_1
     {
         public static void ExceptWith<T>(HashSet<T> s, IEnumerable<T> other) { foreach (T x in new List<T>(other)) s.Remove(x); }
         public static void IntersectWith<T>(HashSet<T> s, IEnumerable<T> other) { HashSet<T> o = new HashSet<T>(other); s.RemoveWhere(x => !o.Contains(x)); }
         public static bool SetEquals<T>(HashSet<T> s, IEnumerable<T> other) { HashSet<T> o = new HashSet<T>(other); if (o.Count != s.Count) return false; foreach (T x in o) if (!s.Contains(x)) return false; return true; }
         public static bool IsSupersetOf<T>(HashSet<T> s, IEnumerable<T> other) { foreach (T x in other) if (!s.Contains(x)) return false; return true; }
     }
-    public static class System_Collections_Generic_LinkedList_1
+    public static partial class System_Collections_Generic_LinkedList_1
     {
         public static LinkedListNode<T> AddAfter<T>(LinkedList<T> l, LinkedListNode<T> node, T x)
         {
@@ -231,9 +284,9 @@ namespace Extra
         }
         public static void RemoveLast<T>(LinkedList<T> l) { l.Remove(l.Last); }
     }
-    public static class System_Collections_IDictionary { public static ICollection get_Keys(IDictionary d) { ArrayList keys = new ArrayList(); foreach (DictionaryEntry e in d) keys.Add(e.Key); return keys; } }
+    public static partial class System_Collections_IDictionary { public static ICollection get_Keys(IDictionary d) { ArrayList keys = new ArrayList(); foreach (DictionaryEntry e in d) keys.Add(e.Key); return keys; } }
 
-    public static class System_DateTime
+    public static partial class System_DateTime
     {
         public static DateTime Parse(string s) { return DateTime.Parse(s, null); }
         public static DateTime ParseExact(string s, string f, IFormatProvider p) { return DateTime.ParseExact(s, f, p, DateTimeStyles.None); }
@@ -243,25 +296,25 @@ namespace Extra
         public static DateTime AddHours(ref DateTime d, double n) { return d.AddSeconds(n * 3600); }
         public static DateTime AddMinutes(ref DateTime d, double n) { return d.AddSeconds(n * 60); }
     }
-    public static class System_Collections_Generic_SortedList_2 { public static SortedList<K, V> New<K, V>(int room) { return new SortedList<K, V>(); } }
-    public static class System_Guid { public static bool TryParse(string s, out Guid g) { try { g = new Guid(s); return true; } catch (Exception) { g = new Guid(); return false; } } }
-    public static class System_Diagnostics_StackTrace { public static System.Diagnostics.StackTrace New(int skip) { return new System.Diagnostics.StackTrace(); } public static System.Diagnostics.StackTrace New(bool files) { return new System.Diagnostics.StackTrace(); } public static int get_FrameCount(System.Diagnostics.StackTrace t) { return 3; } public static System.Diagnostics.StackFrame[] GetFrames(System.Diagnostics.StackTrace t) { return new[] { new System.Diagnostics.StackFrame(), new System.Diagnostics.StackFrame(), new System.Diagnostics.StackFrame() }; } }
-    public static class System_TimeSpan { public static TimeSpan Duration(ref TimeSpan t) { return new TimeSpan(t.Ticks < 0 ? -t.Ticks : t.Ticks); } public static int get_Days(ref TimeSpan t) { return (int)(t.Ticks / 864000000000L); } }
-    public static class System_Math { public static double Tanh(double x) { if (x > 20) return 1; if (x < -20) return -1; double a = Math.Exp(x), b = Math.Exp(-x); return (a - b) / (a + b); } }
-    public static class System_Nullable_1 { public static T GetValueOrDefault<T>(ref T? v, T other) where T : struct { return v.HasValue ? v.Value : other; } }
-    public static class System_String
+    public static partial class System_Collections_Generic_SortedList_2 { public static SortedList<K, V> New<K, V>(int room) { return new SortedList<K, V>(); } }
+    public static partial class System_Guid { public static bool TryParse(string s, out Guid g) { try { g = new Guid(s); return true; } catch (Exception) { g = new Guid(); return false; } } }
+    public static partial class System_Diagnostics_StackTrace { public static System.Diagnostics.StackTrace New(int skip) { return new System.Diagnostics.StackTrace(); } public static System.Diagnostics.StackTrace New(bool files) { return new System.Diagnostics.StackTrace(); } public static int get_FrameCount(System.Diagnostics.StackTrace t) { return 3; } public static System.Diagnostics.StackFrame[] GetFrames(System.Diagnostics.StackTrace t) { return new[] { new System.Diagnostics.StackFrame(), new System.Diagnostics.StackFrame(), new System.Diagnostics.StackFrame() }; } }
+    public static partial class System_TimeSpan { public static TimeSpan Duration(ref TimeSpan t) { return new TimeSpan(t.Ticks < 0 ? -t.Ticks : t.Ticks); } public static int get_Days(ref TimeSpan t) { return (int)(t.Ticks / 864000000000L); } }
+    public static partial class System_Math { public static double Tanh(double x) { if (x > 20) return 1; if (x < -20) return -1; double a = Math.Exp(x), b = Math.Exp(-x); return (a - b) / (a + b); } }
+    public static partial class System_Nullable_1 { public static T GetValueOrDefault<T>(ref T? v, T other) where T : struct { return v.HasValue ? v.Value : other; } }
+    public static partial class System_String
     {
         public static bool StartsWith(string s, string t, bool anyCase, CultureInfo c) { return s.Length >= t.Length && string.Compare(s.Substring(0, t.Length), t, anyCase) == 0; }
         public static bool EndsWith(string s, string t, bool anyCase, CultureInfo c) { return s.Length >= t.Length && string.Compare(s.Substring(s.Length - t.Length), t, anyCase) == 0; }
         public static string[] Split(string s, char[] by, int max, StringSplitOptions o) { List<string> l = new List<string>(s.Split(by, o)); while (l.Count > max && max > 0) { l[max - 1] += by[0] + l[max]; l.RemoveAt(max); } return l.ToArray(); }
     }
-    public static class System_IO_Path
+    public static partial class System_IO_Path
     {
         public static bool HasExtension(string p) { return Path.GetExtension(p).Length > 0; }
         public static string GetTempFileName() { string p = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()); File.WriteAllText(p, ""); return p; }
         public static string Combine(string a, string b, string c, string d) { return Path.Combine(Path.Combine(a, b), Path.Combine(c, d)); }
     }
-    public static class System_IO_Directory
+    public static partial class System_IO_Directory
     {
         static string[] Both(string[] a, string[] b) { List<string> l = new List<string>(a); l.AddRange(b); return l.ToArray(); }
         public static string[] GetDirectories(string p, string pattern) { return Directory.GetDirectories(p, pattern, SearchOption.TopDirectoryOnly); }
@@ -270,32 +323,32 @@ namespace Extra
         public static DateTime GetLastWriteTime(string p) { return File.GetLastWriteTime(p); }
         public static void Move(string a, string b) { Directory.CreateDirectory(b); foreach (string f in Directory.GetFiles(a)) File.Move(f, Path.Combine(b, Path.GetFileName(f))); foreach (string d in Directory.GetDirectories(a)) Move(d, Path.Combine(b, Path.GetFileName(d))); Directory.Delete(a); }
     }
-    public static class System_IO_Stream { public static void CopyTo(Stream a, Stream b) { byte[] piece = new byte[16384]; int n; while ((n = a.Read(piece, 0, piece.Length)) > 0) b.Write(piece, 0, n); } }
-    public static class System_Reflection_AssemblyTitleAttribute { public static string get_Title(System.Reflection.AssemblyTitleAttribute a) { return ""; } }
-    public static class System_Reflection_Assembly { public static Type GetType(System.Reflection.Assembly a, string name, bool strict) { Type t = a.GetType(name); if (t == null && strict) throw new TypeLoadException("no " + name); return t; } }
-    public static class System_Text_StringBuilder { public static System.Text.StringBuilder Append(System.Text.StringBuilder b, bool v) { return b.Append(v.ToString()); } public static System.Text.StringBuilder Append(System.Text.StringBuilder b, float v) { return b.Append(v.ToString()); } public static System.Text.StringBuilder Append(System.Text.StringBuilder b, double v) { return b.Append(v.ToString()); } }
-    public static class System_Text_RegularExpressions_Regex { public static System.Text.RegularExpressions.Match Match(string s, string p) { return new System.Text.RegularExpressions.Regex(p).Match(s); } public static bool IsMatch(string s, string p) { return new System.Text.RegularExpressions.Regex(p).IsMatch(s); } public static string Replace(string s, string p, string by) { return new System.Text.RegularExpressions.Regex(p).Replace(s, by); } }
-    public static class System_Security_Cryptography_HashAlgorithm { public static byte[] ComputeHash(System.Security.Cryptography.HashAlgorithm h, Stream s) { MemoryStream all = new MemoryStream(); System_IO_Stream.CopyTo(s, all); return h.ComputeHash(all.ToArray()); } }
-    public static class System_Uri { public static string EscapeUriString(string s) { return s.Replace("%", "%25").Replace(" ", "%20").Replace("\"", "%22").Replace("<", "%3C").Replace(">", "%3E"); } }
+    public static partial class System_IO_Stream { public static void CopyTo(Stream a, Stream b) { byte[] piece = new byte[16384]; int n; while ((n = a.Read(piece, 0, piece.Length)) > 0) b.Write(piece, 0, n); } }
+    public static partial class System_Reflection_AssemblyTitleAttribute { public static string get_Title(System.Reflection.AssemblyTitleAttribute a) { return ""; } }
+    public static partial class System_Reflection_Assembly { public static Type GetType(System.Reflection.Assembly a, string name, bool strict) { Type t = a.GetType(name); if (t == null && strict) throw new TypeLoadException("no " + name); return t; } }
+    public static partial class System_Text_StringBuilder { public static System.Text.StringBuilder Append(System.Text.StringBuilder b, bool v) { return b.Append(v.ToString()); } public static System.Text.StringBuilder Append(System.Text.StringBuilder b, float v) { return b.Append(v.ToString()); } public static System.Text.StringBuilder Append(System.Text.StringBuilder b, double v) { return b.Append(v.ToString()); } }
+    public static partial class System_Text_RegularExpressions_Regex { public static System.Text.RegularExpressions.Match Match(string s, string p) { return new System.Text.RegularExpressions.Regex(p).Match(s); } public static bool IsMatch(string s, string p) { return new System.Text.RegularExpressions.Regex(p).IsMatch(s); } public static string Replace(string s, string p, string by) { return new System.Text.RegularExpressions.Regex(p).Replace(s, by); } }
+    public static partial class System_Security_Cryptography_HashAlgorithm { public static byte[] ComputeHash(System.Security.Cryptography.HashAlgorithm h, Stream s) { MemoryStream all = new MemoryStream(); System_IO_Stream.CopyTo(s, all); return h.ComputeHash(all.ToArray()); } }
+    public static partial class System_Uri { public static string EscapeUriString(string s) { return s.Replace("%", "%25").Replace(" ", "%20").Replace("\"", "%22").Replace("<", "%3C").Replace(">", "%3E"); } }
 
     // --- Unity: sums
-    public static class UnityEngine_Vector3
+    public static partial class UnityEngine_Vector3
     {
         public static Vector3 LerpUnclamped(Vector3 a, Vector3 b, float t) { return a + (b - a) * t; }
         public static void Set(ref Vector3 v, float x, float y, float z) { v.x = x; v.y = y; v.z = z; }
     }
-    public static class UnityEngine_Vector4
+    public static partial class UnityEngine_Vector4
     {
         public static void Set(ref Vector4 v, float x, float y, float z, float w) { v.x = x; v.y = y; v.z = z; v.w = w; }
         public static Vector4 MoveTowards(Vector4 a, Vector4 b, float most) { float x = b.x - a.x, y = b.y - a.y, z = b.z - a.z, w = b.w - a.w, d = (float)Math.Sqrt(x * x + y * y + z * z + w * w); if (d <= most || d == 0) return b; most /= d; return new Vector4(a.x + x * most, a.y + y * most, a.z + z * most, a.w + w * most); }
     }
-    public static class UnityEngine_Vector2
+    public static partial class UnityEngine_Vector2
     {
         public static Vector2 Min(Vector2 a, Vector2 b) { return new Vector2(Math.Min(a.x, b.x), Math.Min(a.y, b.y)); }
         public static Vector2 Max(Vector2 a, Vector2 b) { return new Vector2(Math.Max(a.x, b.x), Math.Max(a.y, b.y)); }
         public static float Angle(Vector2 a, Vector2 b) { double l = Math.Sqrt((double)(a.x * a.x + a.y * a.y) * (b.x * b.x + b.y * b.y)); if (l < 1e-15) return 0; return (float)(Math.Acos(Math.Max(-1, Math.Min(1, (a.x * b.x + a.y * b.y) / l))) * 180 / Math.PI); }
     }
-    public static class UnityEngine_Mathf
+    public static partial class UnityEngine_Mathf
     {
         public static float Min(float[] a) { if (a.Length == 0) return 0; float m = a[0]; foreach (float x in a) if (x < m) m = x; return m; }
         public static int Min(int[] a) { if (a.Length == 0) return 0; int m = a[0]; foreach (int x in a) if (x < m) m = x; return m; }
@@ -303,10 +356,10 @@ namespace Extra
         public static int Max(int[] a) { if (a.Length == 0) return 0; int m = a[0]; foreach (int x in a) if (x > m) m = x; return m; }
         public static float LerpUnclamped(float a, float b, float t) { return a + (b - a) * t; }
     }
-    public static class UnityEngine_Quaternion { public static Quaternion get_normalized(ref Quaternion q) { float l = (float)Math.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w); Quaternion r = q; if (l > 0) { r.x /= l; r.y /= l; r.z /= l; r.w /= l; } return r; } }
-    public static class UnityEngine_Color { public static void set_Item(ref Color c, int i, float v) { if (i == 0) c.r = v; else if (i == 1) c.g = v; else if (i == 2) c.b = v; else c.a = v; } public static float get_Item(ref Color c, int i) { return i == 0 ? c.r : i == 1 ? c.g : i == 2 ? c.b : c.a; } }
-    public static class UnityEngine_Rect { public static void set_size(ref Rect r, Vector2 s) { r.width = s.x; r.height = s.y; } public static void set_position(ref Rect r, Vector2 p) { r.x = p.x; r.y = p.y; } }
-    public static class UnityEngine_Plane
+    public static partial class UnityEngine_Quaternion { public static Quaternion get_normalized(ref Quaternion q) { float l = (float)Math.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w); Quaternion r = q; if (l > 0) { r.x /= l; r.y /= l; r.z /= l; r.w /= l; } return r; } }
+    public static partial class UnityEngine_Color { public static void set_Item(ref Color c, int i, float v) { if (i == 0) c.r = v; else if (i == 1) c.g = v; else if (i == 2) c.b = v; else c.a = v; } public static float get_Item(ref Color c, int i) { return i == 0 ? c.r : i == 1 ? c.g : i == 2 ? c.b : c.a; } }
+    public static partial class UnityEngine_Rect { public static void set_size(ref Rect r, Vector2 s) { r.width = s.x; r.height = s.y; } public static void set_position(ref Rect r, Vector2 p) { r.x = p.x; r.y = p.y; } }
+    public static partial class UnityEngine_Plane
     {
         public static Plane New(Vector3 a, Vector3 b, Vector3 c) { Vector3 n = Vector3.Cross(b - a, c - a); float l = n.magnitude; return new Plane(l > 0 ? n * (1 / l) : n, a); }
         public static float get_distance(ref Plane p) { return Distance(ref p); }
@@ -317,7 +370,7 @@ namespace Extra
         public static bool GetSide(ref Plane p, Vector3 v) { return GetDistanceToPoint(ref p, v) > 0; }
         public static Vector3 ClosestPointOnPlane(ref Plane p, Vector3 v) { return v - p.normal * GetDistanceToPoint(ref p, v); }
     }
-    public static class UnityEngine_Matrix4x4
+    public static partial class UnityEngine_Matrix4x4
     {
         static Matrix4x4 Of(float a, float b, float c, float d) { return new Matrix4x4(new Vector4(a, 0, 0, 0), new Vector4(0, b, 0, 0), new Vector4(0, 0, c, 0), new Vector4(0, 0, 0, d)); }
         static float Part(Vector4 v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
@@ -331,7 +384,7 @@ namespace Extra
     }
 
     // --- Unity: objects in the world
-    public static class UnityEngine_Physics
+    public static partial class UnityEngine_Physics
     {
         public static bool Linecast(Vector3 a, Vector3 b) { Vector3 d = b - a; return Physics.Raycast(a, d, d.magnitude); }
         public static bool Linecast(Vector3 a, Vector3 b, int layers) { Vector3 d = b - a; return Physics.Raycast(a, d, d.magnitude, layers); }
@@ -349,12 +402,12 @@ namespace Extra
         public static Collider[] OverlapCapsule(Vector3 a, Vector3 b, float size, int layers, QueryTriggerInteraction t) { return Physics.OverlapSphere((a + b) * 0.5f, size + (b - a).magnitude / 2, layers, t); }
         public static void IgnoreLayerCollision(int a, int b, bool ignore) { }
     }
-    public static class UnityEngine_ColorUtility { static string Two(float v) { return ((int)(Math.Max(0, Math.Min(1, v)) * 255 + 0.5f)).ToString("X2"); } public static string ToHtmlStringRGBA(Color c) { return Two(c.r) + Two(c.g) + Two(c.b) + Two(c.a); } }
-    public static class UnityEngine_RectTransform { public static Vector3 get_anchoredPosition3D(RectTransform t) { Vector2 p = t.anchoredPosition; return new Vector3(p.x, p.y, t.localPosition.z); } }
-    public static class UnityEngine_RectTransformUtility { public static bool RectangleContainsScreenPoint(RectTransform t, Vector2 p) { return RectangleContainsScreenPoint(t, p, null); } public static bool RectangleContainsScreenPoint(RectTransform t, Vector2 p, Camera c) { Vector2 at; if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(t, p, c, out at)) return false; Rect r = t.rect; return at.x >= r.x && at.y >= r.y && at.x <= r.x + r.width && at.y <= r.y + r.height; } }
-    public static class UnityEngine_Light { public static void set_colorTemperature(Light l, float t) { } public static void set_useColorTemperature(Light l, bool b) { } }
-    public static class UnityEngine_GameObject { public static UnityEngine.SceneManagement.Scene get_scene(GameObject g) { return UnityEngine.SceneManagement.SceneManager.GetActiveScene(); } }
-    public static class UnityEngine_Rigidbody
+    public static partial class UnityEngine_ColorUtility { static string Two(float v) { return ((int)(Math.Max(0, Math.Min(1, v)) * 255 + 0.5f)).ToString("X2"); } public static string ToHtmlStringRGBA(Color c) { return Two(c.r) + Two(c.g) + Two(c.b) + Two(c.a); } }
+    public static partial class UnityEngine_RectTransform { public static Vector3 get_anchoredPosition3D(RectTransform t) { Vector2 p = t.anchoredPosition; return new Vector3(p.x, p.y, t.localPosition.z); } }
+    public static partial class UnityEngine_RectTransformUtility { public static bool RectangleContainsScreenPoint(RectTransform t, Vector2 p) { return RectangleContainsScreenPoint(t, p, null); } public static bool RectangleContainsScreenPoint(RectTransform t, Vector2 p, Camera c) { Vector2 at; if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(t, p, c, out at)) return false; Rect r = t.rect; return at.x >= r.x && at.y >= r.y && at.x <= r.x + r.width && at.y <= r.y + r.height; } }
+    public static partial class UnityEngine_Light { public static void set_colorTemperature(Light l, float t) { } public static void set_useColorTemperature(Light l, bool b) { } }
+    public static partial class UnityEngine_GameObject { public static UnityEngine.SceneManagement.Scene get_scene(GameObject g) { return UnityEngine.SceneManagement.SceneManager.GetActiveScene(); } }
+    public static partial class UnityEngine_Rigidbody
     {
         public static void AddRelativeForce(Rigidbody r, Vector3 f) { r.AddForce(r.rotation * f, ForceMode.Force); }
         public static void AddRelativeForce(Rigidbody r, Vector3 f, ForceMode m) { r.AddForce(r.rotation * f, m); }
@@ -364,7 +417,7 @@ namespace Extra
         public static void set_collisionDetectionMode(Rigidbody r, CollisionDetectionMode m) { }
         public static void Sleep(Rigidbody r) { }
     }
-    public static class UnityEngine_Camera
+    public static partial class UnityEngine_Camera
     {
         public static void CopyFrom(Camera c, Camera o)
         {
@@ -376,7 +429,7 @@ namespace Extra
         public static void set_allowMSAA(Camera c, bool b) { }
         public static void set_renderingPath(Camera c, RenderingPath p) { }
     }
-    public static class UnityEngine_LineRenderer
+    public static partial class UnityEngine_LineRenderer
     {
         public static void SetPositions(LineRenderer l, Vector3[] p) { int n = Math.Min(p.Length, l.positionCount); for (int i = 0; i < n; i++) l.SetPosition(i, p[i]); }
         public static void SetWidth(LineRenderer l, float a, float b) { l.startWidth = a; l.endWidth = b; }
@@ -390,18 +443,78 @@ namespace Extra
         public static void set_loop(LineRenderer l, bool b) { }
         public static Color get_startColor(LineRenderer l) { return new Color(1, 1, 1, 1); }
     }
-    public static class UnityEngine_Caching { public static bool ClearCache() { return true; } }
-    public static class UnityEngine_SkinnedMeshRenderer { public static void BakeMesh(SkinnedMeshRenderer r, Mesh m) { Mesh from = r.sharedMesh; if (from == null) return; m.Clear(); m.vertices = from.vertices; m.normals = from.normals; m.uv = from.uv; m.triangles = from.triangles; } }
-    public static class UnityEngine_AssetBundle
+    public static partial class UnityEngine_SkinnedMeshRenderer { public static void BakeMesh(SkinnedMeshRenderer r, Mesh m) { Mesh from = r.sharedMesh; if (from == null) return; m.Clear(); m.vertices = from.vertices; m.normals = from.normals; m.uv = from.uv; m.triangles = from.triangles; } }
+    // The game only ever sets these, so their getters were left out of it. The values are read from where the engine keeps them.
+    public static unsafe partial class UnityEngine_ConfigurableJoint
     {
-        public static IEnumerable<AssetBundle> GetAllLoadedAssetBundles() { return new AssetBundle[0]; }
-        // Gives back nothing when the file was not made for the browser; mods check for that.
-        public static AssetBundle LoadFromFile(string path) { return File.Exists(path) ? AssetBundle.LoadFromMemory(File.ReadAllBytes(path)) : null; }
+        static byte* At(ConfigurableJoint j, int place) { if (j == null) throw new NullReferenceException(); return (byte*)j.m_CachedPtr + place; }
+        static ConfigurableJointMotion Motion(ConfigurableJoint j, int place) { int v = *(int*)At(j, place); return v < 0 || v > 2 ? ConfigurableJointMotion.Locked : (ConfigurableJointMotion)v; }
+        public static ConfigurableJointMotion get_xMotion(ConfigurableJoint j) { return Motion(j, 108); }
+        public static ConfigurableJointMotion get_yMotion(ConfigurableJoint j) { return Motion(j, 112); }
+        public static ConfigurableJointMotion get_zMotion(ConfigurableJoint j) { return Motion(j, 116); }
+        public static ConfigurableJointMotion get_angularXMotion(ConfigurableJoint j) { return Motion(j, 120); }
+        public static ConfigurableJointMotion get_angularYMotion(ConfigurableJoint j) { return Motion(j, 124); }
+        public static ConfigurableJointMotion get_angularZMotion(ConfigurableJoint j) { return Motion(j, 128); }
+        public static RotationDriveMode get_rotationDriveMode(ConfigurableJoint j) { return *(int*)At(j, 324) == 1 ? RotationDriveMode.Slerp : RotationDriveMode.XYAndZ; }
+        public static SoftJointLimit get_angularZLimit(ConfigurableJoint j) { return *(SoftJointLimit*)At(j, 204); }
+        public static Vector3 get_targetVelocity(ConfigurableJoint j) { return *(Vector3*)At(j, 360); }
     }
-    public static class UnityEngine_Bounds { public static void Expand(ref Bounds b, float by) { b.size = b.size + new Vector3(by, by, by); } }
-    public static class UnityEngine_Transform { public static void Translate(Transform t, Vector3 v, Transform to) { t.position += to == null ? v : to.rotation * v; }
+    public static partial class UnityEngine_AssetBundle
+    {
+        static readonly List<AssetBundle> loaded = new List<AssetBundle>();
+        static bool forWindows; // were there any shaders a browser can't use? bundle.js leaves a mark
+        public static AssetBundle Open(byte[] file)
+        {
+            if (file == null || file.Length < 40) return null;
+            AssetBundle b = AssetBundle.LoadFromMemory(file);
+            if (b != null) loaded.Add(b); if (file[16] == (byte)'y') forWindows = true;
+            return b;
+        }
+        // "Later" is now: the file is opened at once, and who waits for it finds it ready.
+        public static readonly Dictionary<AsyncOperation, AssetBundle> asked = new Dictionary<AsyncOperation, AssetBundle>();
+        public static AssetBundleCreateRequest LoadFromFileAsync(string path) { return Later(LoadFromFile(path)); }
+        public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] file) { return Later(Open(file)); }
+        static AssetBundleCreateRequest Later(AssetBundle b) { AssetBundleCreateRequest r = (AssetBundleCreateRequest)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(AssetBundleCreateRequest)); asked[r] = b; return r; }
+        public static AssetBundleRequest LoadAllAssetsAsync(AssetBundle b) { return b.LoadAllAssetsAsync(typeof(UnityEngine.Object)); }
+        public static AssetBundleRequest LoadAllAssetsAsync<T>(AssetBundle b) { return b.LoadAllAssetsAsync(typeof(T)); }
+        // Gives what was just loaded the game's own shaders, where its own don't work here.
+        public static void Repair()
+        {
+            if (!forWindows) return;
+            Dictionary<string, Shader> good = null;
+            foreach (UnityEngine.Object o in Resources.FindObjectsOfTypeAll(typeof(Material)))
+            {
+                Material m = (Material)o; Shader s = m.shader, other = null; if (s == null || s.isSupported) continue;
+                if (good == null) { good = new Dictionary<string, Shader>(); foreach (UnityEngine.Object x in Resources.FindObjectsOfTypeAll(typeof(Shader))) if (((Shader)x).isSupported) good[((Shader)x).name] = (Shader)x; }
+                string n = s.name; if (n.StartsWith("Hidden/")) continue;
+                if (!good.TryGetValue(n, out other) && !good.TryGetValue("Legacy Shaders/" + n, out other))
+                    good.TryGetValue(n.Contains("Smoke") || n.Contains("Particle") ? "KSP/Particles/Alpha Blended" : n.Contains("Self-Illumin") ? "KSP/Emissive/Diffuse" : n.StartsWith("TextMeshPro") ? "TextMeshPro/Mobile/Distance Field" : n.StartsWith("Unlit/") ? "KSP/Unlit" : "KSP/Diffuse", out other);
+                if (other != null) m.shader = other;
+            }
+        }
+        public static IEnumerable<AssetBundle> GetAllLoadedAssetBundles() { loaded.RemoveAll(b => b == null); return loaded.ToArray(); }
+        // The files are repacked for the browser before the game starts, see bundle.js.
+        public static AssetBundle LoadFromFile(string path) { return File.Exists(path) ? Open(File.ReadAllBytes(path)) : null; }
+        static List<UnityEngine.Object> All(AssetBundle b, Type t)
+        {
+            List<UnityEngine.Object> all = new List<UnityEngine.Object>();
+            foreach (string name in b.GetAllAssetNames()) { UnityEngine.Object o = b.LoadAsset(name, t); if (o != null) all.Add(o); }
+            Repair(); return all;
+        }
+        public static UnityEngine.Object[] LoadAllAssets(AssetBundle b) { return All(b, typeof(UnityEngine.Object)).ToArray(); }
+        public static UnityEngine.Object[] LoadAllAssets(AssetBundle b, Type t) { return All(b, t).ToArray(); }
+        public static T[] LoadAllAssets<T>(AssetBundle b) where T : UnityEngine.Object
+        {
+            List<UnityEngine.Object> all = All(b, typeof(T)); T[] r = new T[all.Count];
+            for (int i = 0; i < r.Length; i++) r[i] = (T)all[i];
+            return r;
+        }
+        public static T[] LoadAssetWithSubAssets<T>(AssetBundle b, string name) where T : UnityEngine.Object { T o = (T)b.LoadAsset(name, typeof(T)); Repair(); return o == null ? new T[0] : new T[] { o }; }
+    }
+    public static partial class UnityEngine_Bounds { public static void Expand(ref Bounds b, float by) { b.size = b.size + new Vector3(by, by, by); } }
+    public static partial class UnityEngine_Transform { public static void Translate(Transform t, Vector3 v, Transform to) { t.position += to == null ? v : to.rotation * v; }
         public static void Translate(Transform t, float x, float y, float z, Space s) { Vector3 v = new Vector3(x, y, z); t.position += s == Space.Self ? t.rotation * v : v; } }
-    public static class UnityEngine_Renderer
+    public static partial class UnityEngine_Renderer
     {
         public static void set_lightProbeUsage(Renderer r, UnityEngine.Rendering.LightProbeUsage u) { }
         public static void set_forceRenderingOff(Renderer r, bool off) { r.enabled = !off; }
@@ -409,7 +522,7 @@ namespace Extra
         public static bool get_receiveShadows(Renderer r) { return true; }
         public static void GetSharedMaterials(Renderer r, List<Material> l) { l.Clear(); l.AddRange(r.sharedMaterials); }
     }
-    public static class UnityEngine_Mesh
+    public static partial class UnityEngine_Mesh
     {
         public static bool get_isReadable(Mesh m) { return true; }
         public static void GetVertices(Mesh m, List<Vector3> l) { l.Clear(); l.AddRange(m.vertices); }
@@ -430,21 +543,21 @@ namespace Extra
             mesh.tangents = o;
         }
     }
-    public static class UnityEngine_Gradient
+    public static partial class UnityEngine_Gradient
     {
         public static void set_mode(Gradient g, GradientMode m) { }
         public static void set_colorKeys(Gradient g, GradientColorKey[] k) { g.SetKeys(k, g.alphaKeys); }
         public static void set_alphaKeys(Gradient g, GradientAlphaKey[] k) { g.SetKeys(g.colorKeys, k); }
     }
-    public static class UnityEngine_Texture { public static void set_wrapModeU(Texture t, TextureWrapMode m) { t.wrapMode = m; } public static void set_wrapModeV(Texture t, TextureWrapMode m) { t.wrapMode = m; } }
-    public static class UnityEngine_Texture2D
+    public static partial class UnityEngine_Texture { public static void set_wrapModeU(Texture t, TextureWrapMode m) { t.wrapMode = m; } public static void set_wrapModeV(Texture t, TextureWrapMode m) { t.wrapMode = m; } }
+    public static partial class UnityEngine_Texture2D
     {
         public static bool LoadImage(Texture2D t, byte[] b) { return ImageConversion.LoadImage(t, b); }
         public static bool Resize(Texture2D t, int w, int h) { return t.Reinitialize(w, h); }
         public static void SetPixels(Texture2D t, int x, int y, int w, int h, Color[] c) { t.SetPixels(x, y, w, h, c, 0); }
         public static Color[] GetPixels(Texture2D t, int x, int y, int w, int h) { return t.GetPixels(x, y, w, h, 0); }
     }
-    public static class UnityEngine_RenderTexture
+    public static partial class UnityEngine_RenderTexture
     {
         public static RenderTexture GetTemporary(int w, int h) { return new RenderTexture(w, h, 0); }
         public static RenderTexture GetTemporary(int w, int h, int d) { return new RenderTexture(w, h, d); }
@@ -454,9 +567,9 @@ namespace Extra
         public static void ReleaseTemporary(RenderTexture t) { if (t == null) return; if (RenderTexture.active == t) RenderTexture.active = null; t.Release(); UnityEngine.Object.Destroy(t); }
         public static void set_isPowerOfTwo(RenderTexture t, bool b) { }
     }
-    public static class UnityEngine_Animation { public static void set_cullingType(Animation a, AnimationCullingType t) { } public static void RemoveClip(Animation a, string n) { } public static void Rewind(Animation a) { foreach (AnimationState s in a) s.time = 0; } }
-    public static class UnityEngine_AnimationState { public static bool get_enabled(AnimationState s) { return s.weight > 0; } }
-    public static class UnityEngine_AudioSource
+    public static partial class UnityEngine_Animation { public static void set_cullingType(Animation a, AnimationCullingType t) { } public static void RemoveClip(Animation a, string n) { } public static void Rewind(Animation a) { foreach (AnimationState s in a) s.time = 0; } }
+    public static partial class UnityEngine_AnimationState { public static bool get_enabled(AnimationState s) { return s.weight > 0; } }
+    public static partial class UnityEngine_AudioSource
     {
         public static void set_minDistance(AudioSource a, float d) { }
         public static float get_minDistance(AudioSource a) { return 1; }
@@ -465,10 +578,10 @@ namespace Extra
         public static void set_bypassReverbZones(AudioSource a, bool b) { }
         public static void UnPause(AudioSource a) { a.Play(); }
     }
-    public static class UnityEngine_Collider { public static PhysicMaterial get_material(Collider c) { return c.sharedMaterial; } }
-    public static class UnityEngine_Joint { public static Vector3 get_currentTorque(Joint j) { return Vector3.zero; } }
-    public static class UnityEngine_ParticleSystem { public static void Clear(ParticleSystem p) { } }
-    public static class UnityEngine_ParticleSystem_MainModule
+    public static partial class UnityEngine_Collider { public static PhysicMaterial get_material(Collider c) { return c.sharedMaterial; } }
+    public static partial class UnityEngine_Joint { public static Vector3 get_currentTorque(Joint j) { return Vector3.zero; } }
+    public static partial class UnityEngine_ParticleSystem { public static void Clear(ParticleSystem p) { } }
+    public static partial class UnityEngine_ParticleSystem_MainModule
     {
         public static void set_loop(ref ParticleSystem.MainModule m, bool b) { }
         public static void set_maxParticles(ref ParticleSystem.MainModule m, int n) { }
@@ -480,21 +593,20 @@ namespace Extra
         public static void set_startRotationY(ref ParticleSystem.MainModule m, ParticleSystem.MinMaxCurve c) { }
         public static void set_startRotationZ(ref ParticleSystem.MainModule m, ParticleSystem.MinMaxCurve c) { }
     }
-    public static class UnityEngine_ParticleSystem_ShapeModule
+    public static partial class UnityEngine_ParticleSystem_ShapeModule
     {
         public static void set_enabled(ref ParticleSystem.ShapeModule m, bool b) { }
         public static void set_shapeType(ref ParticleSystem.ShapeModule m, ParticleSystemShapeType t) { }
         public static void set_angle(ref ParticleSystem.ShapeModule m, float a) { }
     }
-    public static class UnityEngine_ParticleSystemRenderer { public static void set_sortMode(ParticleSystemRenderer r, ParticleSystemSortMode m) { } public static void set_mesh(ParticleSystemRenderer r, Mesh m) { } }
-    public static class UnityEngine_WheelCollider { public static void set_brakeTorque(WheelCollider w, float t) { } }
-    public static class UnityEngine_WWW { public static void LoadImageIntoTexture(WWW w, Texture2D t) { ImageConversion.LoadImage(t, w.bytes); } }
-    public static class UnityEngine_PlayerPrefs { public static void Save() { } }
-    public static class UnityEngine_RenderSettings { public static UnityEngine.Rendering.AmbientMode get_ambientMode() { return UnityEngine.Rendering.AmbientMode.Flat; } }
-    public static class UnityEngine_SystemInfo { public static bool get_supportsComputeShaders() { return false; } }
+    public static partial class UnityEngine_ParticleSystemRenderer { public static void set_sortMode(ParticleSystemRenderer r, ParticleSystemSortMode m) { } public static void set_mesh(ParticleSystemRenderer r, Mesh m) { } }
+    public static partial class UnityEngine_WheelCollider { public static void set_brakeTorque(WheelCollider w, float t) { } }
+    public static partial class UnityEngine_PlayerPrefs { public static void Save() { } }
+    public static partial class UnityEngine_RenderSettings { public static UnityEngine.Rendering.AmbientMode get_ambientMode() { return UnityEngine.Rendering.AmbientMode.Flat; } }
+    public static partial class UnityEngine_SystemInfo { public static bool get_supportsComputeShaders() { return false; } }
 
     // --- Unity: keys, and drawing by hand
-    public static class UnityEngine_Input
+    public static partial class UnityEngine_Input
     {
         static KeyCode Code(string n)
         {
@@ -512,9 +624,9 @@ namespace Extra
         public static bool get_anyKeyDown() { return Input.inputString.Length > 0 || Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1); }
         public static bool get_anyKey() { return Input.inputString.Length > 0 || Input.GetMouseButton(0) || Input.GetMouseButton(1); }
     }
-    public static class UnityEngine_GL { public static void Vertex(Vector3 v) { GL.Vertex3(v.x, v.y, v.z); } public static void TexCoord2(float x, float y) { GL.TexCoord3(x, y, 0); } public static void TexCoord(Vector3 v) { GL.TexCoord3(v.x, v.y, v.z); } public static void Clear(bool depth, bool color, Color c) { } public static void set_modelview(Matrix4x4 m) { GL.MultMatrix(m); } }
-    public static class UnityEngine_Graphics { public static void SetRenderTarget(RenderTexture t) { RenderTexture.active = t; } public static void DrawTexture(Rect r, Texture t) { GUI.DrawTexture(r, t); } }
-    public static class UnityEngine_GUI
+    public static partial class UnityEngine_GL { public static void Vertex(Vector3 v) { GL.Vertex3(v.x, v.y, v.z); } public static void TexCoord2(float x, float y) { GL.TexCoord3(x, y, 0); } public static void TexCoord(Vector3 v) { GL.TexCoord3(v.x, v.y, v.z); } public static void Clear(bool depth, bool color, Color c) { } public static void set_modelview(Matrix4x4 m) { GL.MultMatrix(m); } }
+    public static partial class UnityEngine_Graphics { public static void SetRenderTarget(RenderTexture t) { RenderTexture.active = t; } public static void DrawTexture(Rect r, Texture t) { GUI.DrawTexture(r, t); } }
+    public static partial class UnityEngine_GUI
     {
         static GUIContent C(string s) { return new GUIContent(s); }
         public static int get_depth() { return 0; }
@@ -534,7 +646,7 @@ namespace Extra
         public static Vector2 BeginScrollView(Rect r, Vector2 at, Rect inside, bool h, bool v) { return GUI.BeginScrollView(r, at, inside, h, v, GUI.skin.horizontalScrollbar, GUI.skin.verticalScrollbar, GUI.skin.scrollView); }
         public static Vector2 BeginScrollView(Rect r, Vector2 at, Rect inside, bool h, bool v, GUIStyle a, GUIStyle b) { return GUI.BeginScrollView(r, at, inside, h, v, a, b, GUI.skin.scrollView); }
     }
-    public static class UnityEngine_GUILayout
+    public static partial class UnityEngine_GUILayout
     {
         public static void Label(Texture t, GUIStyle s, GUILayoutOption[] o) { GUILayout.Label(new GUIContent(t), s, o); }
         public static GUILayoutOption MaxWidth(float w) { return GUILayout.Width(w); }
@@ -542,8 +654,8 @@ namespace Extra
         public static bool RepeatButton(string t, GUIStyle s, GUILayoutOption[] o) { return GUILayout.RepeatButton(t, o); }
         public static string TextArea(string t, int most, GUILayoutOption[] o) { string n = GUILayout.TextArea(t, o); return n.Length > most ? n.Substring(0, most) : n; }
     }
-    public static class UnityEngine_GUILayoutUtility { public static Rect GetRect(float w, float h) { return GUILayoutUtility.GetRect(w, h, GUIStyle.none, new GUILayoutOption[0]); } public static Rect GetRect(float w, float h, GUILayoutOption[] o) { return GUILayoutUtility.GetRect(w, h, GUIStyle.none, o); } }
-    public static class UnityEngine_GUIUtility
+    public static partial class UnityEngine_GUILayoutUtility { public static Rect GetRect(float w, float h) { return GUILayoutUtility.GetRect(w, h, GUIStyle.none, new GUILayoutOption[0]); } public static Rect GetRect(float w, float h, GUILayoutOption[] o) { return GUILayoutUtility.GetRect(w, h, GUIStyle.none, o); } }
+    public static partial class UnityEngine_GUIUtility
     {
         public static void RotateAroundPivot(float angle, Vector2 at) { Vector3 p = new Vector3(at.x, at.y, 0); Matrix4x4 there = UnityEngine_Matrix4x4.Translate(p), back = UnityEngine_Matrix4x4.Translate(p * -1f); GUI.matrix = GUI.matrix * there * Matrix4x4.TRS(Vector3.zero, Quaternion.Euler(0, 0, angle), new Vector3(1, 1, 1)) * back; }
         public static void ScaleAroundPivot(Vector2 by, Vector2 at) { Vector3 p = new Vector3(at.x, at.y, 0); GUI.matrix = GUI.matrix * UnityEngine_Matrix4x4.Translate(p) * UnityEngine_Matrix4x4.Scale(new Vector3(by.x, by.y, 1)) * UnityEngine_Matrix4x4.Translate(p * -1f); }
@@ -552,6 +664,8 @@ namespace Extra
 
 // The script does the patching itself (modulemanager.js). Plugins still look for Module Manager,
 // and some wait until it tells them that it is done. This library has its name, so they find it.
+namespace UnityEngine { public static class Caching { public static bool ClearCache() { return true; } public static bool ready { get { return true; } } } }
+
 namespace ModuleManager
 {
     public static class ModuleManager { }

@@ -96,6 +96,7 @@
   // Not worth loading: what this script does itself, what only looks for updates, and what rewrites running C# code.
   const USELESS = /^(ModuleManager|0Harmony|HarmonyInstaller|MiniAVC|KSP-AVC|CKAN|Mono\.|System\.|UnityEngine|Assembly-CSharp)/i;
   const IN_GAME = /^(mscorlib|netstandard|System|UnityEngine|UnityEditor|Unity\.|Mono\.|Assembly-CSharp|KSPAssets|KSPUtil|Ionic|ICSharpCode|RedShell|MechJebLib|alglib|Scale_Redist|Interstellar_Redist)/i; // also small helpers that plugins do without
+  const WE_HELP = /^(ToolbarControl|ClickThroughBlocker|KSP_Log|SpaceTuxUtility|Shabby|KSPCommunityFixes)$/; // small helper mods that come with this script, see plugins/extras
   const SOUND = /\.(ogg|wav|mp3)$/i;
   let ownSounds = new Set(); // the sounds of mods with a running plugin, without their ending
   const pluginsIn = (zip) => zip.files.filter((f) => /\.dll$/i.test(f.path) && !USELESS.test(f.path.split("/").pop()));
@@ -162,15 +163,16 @@
         if (needs === undefined) withoutPlugin(n, missing, hidden);
       }
     }
-    const plugins = pluginsIn(zip).map((f) => f.path), gives = new Set(), wants = new Set();
+    const plugins = pluginsIn(zip).map((f) => f.path), gives = new Set(), wants = new Set(), native = zip.files.filter((f) => /\.(so|dylib)$/i.test(f.path)).map((f) => f.path.split("/").pop());
     for (const f of pluginsIn(zip)) try {
       const dll = Dll.read(await zip.get(f)), refs = dll.t("AssemblyRef");
       gives.add(dll.name);
       for (let n = 1; n <= refs.rows; n++) if (!IN_GAME.test(refs.name(n))) wants.add(refs.name(n));
-    } catch (_) { /* not C#, the log tells when the game starts */ }
+    } catch (_) { native.push(f.path.split("/").pop()); }
+    const harmony = wants.delete("0Harmony");
     const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name) || (plugins.length && plugins[0].split("/")[0]);
     if (!name) throw new Error("there are no parts, patches or plugins in this zip.");
-    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, plugins, gives: [...gives], wants: [...wants].filter((name) => !gives.has(name)), missing: [...missing].sort() };
+    const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, plugins, gives: [...gives], wants: [...wants].filter((name) => !gives.has(name)), native, harmony, missing: [...missing].sort() };
     if (entry) Object.assign(mod, { id: PACK + entry.id, name: entry.name, parts: entry.parts, shrink: 0, memory: entry.memory, provides: entry.provides, needs: entry.needs, helper: !!entry.helper });
     await store("zips", "readwrite", (s) => s.put(file, mod.id));
     await saveMod(mod);
@@ -294,6 +296,7 @@
       if (some) running.add(m);
       if (some) for (const f of m.zip.forPlugins()) if (f.size < 2e7) data.push([f.path, await m.zip.get(f)]);
     }
+    await repackBundles(data, progress);
     const taken = new Set(); // mods often bring along the same helper files
     for (const m of mods) for (const f of m.zip.files) {
       const path = f.path.toLowerCase();
@@ -552,6 +555,34 @@
   }
 
   let expected = null; // what the game should load, to check that it really did
+  // Asset bundles, made ready for the browser. That takes a moment, so the browser remembers the result.
+  // Many mods have one file for Windows, one for Linux and one for Mac. Only one has to be done: it then goes by all three names.
+  const PLATFORM = /[-_.]?(windows|win64|win32|win|linux64|linux|macosx|macos|osx|mac|x64|x86)(?=[-_.]|$)/gi, REPACKED = "kspweb-bundles-2";
+  const HANDS_OFF = /(^|\/)(EnvironmentalVisualEnhancements|scatterer|StockVolumetricClouds)\//i; // their author does not want them changed
+  async function repackBundles(data, progress) {
+    const groups = new Map(), store = await caches.open(REPACKED).catch(() => null);
+    for (const entry of data) if (Bundles.is(entry[1]) && !HANDS_OFF.test(entry[0])) { const key = folder(entry[0]) + entry[0].slice(folder(entry[0]).length).replace(PLATFORM, "*").toLowerCase(); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(entry); }
+    const rank = ([path]) => /linux/i.test(path) ? 0 : /mac|osx/i.test(path) ? 1 : 2; let done = 0;
+    for (const group of groups.values()) {
+      let best = null;
+      for (const entry of group.sort((a, b) => rank(a) - rank(b))) {
+        try {
+          const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-1", entry[1])), (b) => b.toString(16).padStart(2, "0")).join(""), key = location.origin + "/kspweb-bundle/" + hash;
+          const old = store && await store.match(key); let made;
+          if (old) made = { bytes: new Uint8Array(await old.arrayBuffer()), ready: old.headers.get("X-Ready") === "1" }; else {
+            progress("Preparing mod files: " + entry[0].split("/").pop()); await new Promise((r) => setTimeout(r));
+            made = Bundles.repack(entry[1]);
+            if (store) await store.put(key, new Response(made.bytes, { headers: { "X-Ready": made.ready ? "1" : "0" } })).catch(() => {});
+          }
+          if (!best || made.ready) best = made;
+          if (made.ready) break;
+        } catch (err) { log("mods: " + entry[0] + " can't be used: " + err.message); }
+      }
+      if (best) { for (const entry of group) entry[1] = best.bytes; done++; }
+    }
+    if (done) log("mods: " + done + " asset bundles made ready for the browser");
+  }
+
   // The game could only get sounds from the website. Those of a mod are in its zip, so the browser
   // unpacks them here, and Plugins.addSounds gives them to the game.
   async function unpackSounds(data) {
@@ -696,7 +727,7 @@
 
   function installedList(mods, changed) {
     const change = async (mod, key, value) => { mod[key] = value; await saveMod(mod); changed(); };
-    const lacks = (mod, all) => (pluginsOn() ? (mod.wants || []).filter((name) => !all.some((m) => m.on && (m.gives || []).includes(name))) : []);
+    const lacks = (mod, all) => (pluginsOn() ? (mod.wants || []).filter((name) => !WE_HELP.test(name) && name !== "0Harmony" && !all.some((m) => m.on && (m.gives || []).includes(name))) : []);
     if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. If the mod has a plugin (.dll), also turn on “Run plugins”.");
     return el("ul", {}, ...mods.map((mod) => {
       const box = el("input", { type: "checkbox", checked: mod.on, onchange: () => change(mod, "on", box.checked) });
@@ -715,6 +746,8 @@
           }))) : "",
         (mod.plugins || []).length ? el("p", { className: "kw-small", textContent: (pluginsOn() ? "Its plugin will run: " : "Its plugin is off: ") + mod.plugins.map((f) => f.split("/").pop()).join(", ") + (pluginsOn() ? "" : ". Turn on “Run plugins” to use it.") }) : "",
         lacks(mod, mods).length ? el("p", { className: "kw-small", textContent: "Its plugin also wants " + lacks(mod, mods).join(", ") + ". Without that, some of it may not work." }) : "",
+        (mod.native || []).length ? el("p", { className: "kw-small", textContent: "Won't work here: " + mod.native.join(", ") + (mod.native.length > 1 ? " are" : " is") + " machine code for a desktop computer, which no browser can run. The rest of the mod is used." }) : "",
+        mod.harmony && pluginsOn() ? el("p", { className: "kw-small", textContent: "Its plugin also changes the game's own code while it runs (with “Harmony”). Those changes can't be made in a browser, so some features will be missing." }) : "",
         mod.missing.length && !(pluginsOn() && (mod.plugins || []).length) ? el("details", {}, el("summary", { textContent: ((mod.plugins || []).length ? "Some features need its plugin (" : "Some features need plugin code and won't work (") + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
     }));
   }

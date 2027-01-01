@@ -100,6 +100,19 @@
     }
     // The game runs a class's static constructor by itself, but only finds it if it is in the tables.
     function firstRun(t) { const d = t.def; if (d && !d.game && !d.missing && d.hasCctor && t.args && t.args.length) functionFor(d.methods.find((q) => q.name === ".cctor"), t); }
+    // "MakeGenericMethod" picks types while the game runs, when it is too late to translate anything. The name of the function
+    // is a text nearby, and the rules for its type say which classes can come, so all of those are made ready.
+    function foresee(p, code) {
+      const calls = code.some((c) => { if (c.op !== 0x28 && c.op !== 0x6f) return false; const r = classes.member(p, c.arg); return r.m && r.m.game && r.m.name === "MakeGenericMethod"; }); if (!calls) return;
+      const names = new Set(code.filter((c) => c.op === 0x72).map((c) => p.dll.userString(c.arg & 0xffffff))), rules = p.dll.t("GenericParamConstraint");
+      for (const d of p.defs) for (const m of d.methods) {
+        if (m.genericCount !== 1 || d.genericCount || m.abstract || !names.has(m.name)) continue;
+        const row = p.methodGenerics.get(m.row)[0], need = []; for (let r = 1; r <= rules.rows; r++) if (rules.owner(r) === row) need.push(classes.tokenType(p, rules.type(r)));
+        if (!need.length) continue;
+        const fits = (t) => need.every((n) => { for (const c of classes.chain(t)) if (c === n || classes.facesOf(c).includes(n)) return true; return false; });
+        for (const q of classes.plugins) for (const c of q.defs) if (!c.broken && !c.genericCount && !c.isInterface && !(c.flags & 0x80) && fits(named(c))) functionFor(m, named(d), [named(c)]);
+      }
+    }
     const depthOf = (list) => list.reduce((d, t) => Math.max(d, 1 + depthOf(t.args || (t.of ? [t.of] : []))), 0);
 
     function compileAll() {
@@ -173,6 +186,7 @@
         }
         ins.next = p - codeAt; index.set(ins.at, code.length); code.push(ins);
       }
+      foresee(m.plugin, code);
 
       // --- where the variables live
       const exposed = new Set();
@@ -265,6 +279,7 @@
       }
       function callFound(ref, virtual, constrained, make) {
         if (ref.array) return arrayCall(ref, make);
+        if (ref.behind) return field(null, ref.behind.get ? 0x7b : 0x7d, ref.behind);
         if (ref.missing) { const sig = ref.sig || { params: [], returns: simple("void"), self: false }; for (const _ of sig.params) pop(); if (sig.self && !make) pop(); gone(ref.missing); if (make) pushAny(ft(ref.owner)); else pushAny(fill(fill(sig.returns, ref.owner.args, ref.margs || []), owner.args, margs)); return; }
         if (ref.extra) virtual = make = false, constrained = null;
         const on = ft(ref.owner), cm = ref.m, cargs = ref.margs.map(ft), def = cm.owner;
@@ -553,10 +568,10 @@
           case 0x7b: case 0x7c: case 0x7d: return field(c, o);
           case 0x7e: case 0x7f: case 0x80: return staticField(c, o);
           case 0xd0: return token(c);
-          case 0x106: { const r = classes.member(m.plugin, c.arg); if (r.missing || (r.extra && r.m.params.length)) { gone(r.missing || r.m.name); pushConst("i", 0); return; }
+          case 0x106: { const r = classes.member(m.plugin, c.arg); if (r.missing || r.makes || r.onStruct) { gone(r.missing || r.m.name); pushConst("i", 0); return; }
             pointTo(r); return; }
           case 0x107: {
-            const r = classes.member(m.plugin, c.arg), e = pop(); if (r.missing || r.extra) { gone(r.missing || r.m.name); pushConst("i", 0); return; }
+            const r = classes.member(m.plugin, c.arg), e = pop(); if (r.missing) { gone(r.missing); pushConst("i", 0); return; } if (r.extra) { pointTo(r); return; }
             if (!r.m.virtual || r.m.final) { pointTo(r); return; }
             nullCheck(e); load(e); if (r.m.owner.isInterface) { slot("class", ft(r.owner)); i32(r.m.slot); call(helper("face")); } else { mem(0x28, 0); i32(KLASS.vtable + r.m.slot * 8); op(0x6a); } mem(0x28, 4); push("i"); return;
           }
@@ -569,8 +584,8 @@
           default: throw new Error("unknown instruction 0x" + o.toString(16));
         }
       }
-      function field(c, o) {
-        const r = classes.member(m.plugin, c.arg), e = o === 0x7d ? pop() : null, on = pop();
+      function field(c, o, known) {
+        const r = known || classes.member(m.plugin, c.arg), e = o === 0x7d ? pop() : null, on = pop();
         if (r.missing) { gone(r.missing); if (o !== 0x7d) pushConst("i", 0, { t: simple("object") }); return; }
         const t = ft(r.owner), type = fill(fill(r.f.type, r.owner.args), owner.args, margs), struct = t.def && t.def.isStruct, pl = struct ? layout(t).offsets : classes.place(t).offsets;
         if (r.f.static) { if (e) stack.push(e); return staticField(c, o + 3); }
