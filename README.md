@@ -1,9 +1,10 @@
 # KSPWeb Fixes
 
-A userscript that fixes bugs in the browser port of Kerbal Space Program at `ksp.ishotupa.school`: white VAB, invisible water, double fuel, missing drag, right-click menus, F5, text boxes, mod toggles and clouds.
+A userscript that fixes bugs in the browser port of Kerbal Space Program at `ksp.ishotupa.school`: white VAB, invisible water, rainbow rings on Kerbin, double fuel, missing drag, right-click menus, F5, text boxes, mod toggles and clouds.
 
-It also adds two things:
+It also adds:
 
+- **3D clouds and re-entry flames (F7):** real volumetric clouds on Kerbin, with four quality levels, and plasma that wraps around the shape of your ship. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda.
 - **My mods:** import part mods such as ReStock from their normal zip. Models, textures and configs work. Plugin code (`.dll`) does not.
 - **Planet mover (F8):** push planets and moons with your engines, and crash them into each other. Based on [Celestial Body Mover](https://github.com/Clayell/CelestialBodyMover) by Clayel.
 
@@ -23,6 +24,8 @@ This is an unofficial fan project. It contains no game files.
 | `src/known-modules.txt` | The part modules that are compiled into the port |
 | `src/game.js` | Reads the game's fields and calls its functions by their C# name |
 | `src/planets.js`, `src/planetwindow.js`, `src/boom.js` | The planet mover, its window and the explosions |
+| `src/clouds/`, `src/flames/` | The 3D clouds and the re-entry flames: shaders and the code that runs them |
+| `src/frame.js`, `src/gltools.js`, `src/graphics.js` | Painting into the game's picture, and the F7 window |
 | `src/bookmark.js` | The code inside the bookmark |
 | `src/drag-measurements.json` | Part shapes measured from the part models |
 | `src/make.js` | Builds the script and puts the version and bookmark on the pages |

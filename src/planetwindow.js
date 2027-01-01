@@ -7,6 +7,21 @@
     return days >= 852 ? (days / 426).toFixed(1) + " years" : days >= 2 ? days.toFixed(1) + " days" : s >= 5400 ? (s / 3600).toFixed(1) + " hours" : Math.max(1, Math.round(s / 60)) + " min";
   }
 
+  // The look of the windows in the game. They keep clicks and keys away from it.
+  function dressWindow(win, key) {
+    win.classList.add("kspwebWindow");
+    for (const type of ["mousedown", "mouseup", "click", "wheel", "keydown", "keyup", "keypress"]) win.addEventListener(type, (e) => { if (e.key !== key) e.stopPropagation(); });
+    win.append(el("style", { textContent: `
+      .kspwebWindow { position: fixed; top: 60px; left: 60px; z-index: 3000; width: 310px; max-width: calc(100vw - 32px); max-height: calc(100vh - 80px); overflow: auto; box-sizing: border-box; padding: 16px; background: rgba(38,38,44,.96); color: #ececec; border: 1px solid #55555f; border-radius: 6px; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+      .kspwebWindow h2 { margin: 0 0 6px; font-size: 18px; color: #ffb400; } .kspwebWindow p { margin: 0 0 10px; font-size: 14px; } .kspwebWindow label { display: block; margin: 10px 0; }
+      .kspwebWindow select, .kspwebWindow input[type=range] { display: block; width: 100%; margin: 4px 0 0; accent-color: #ffb400; } .kspwebWindow select { padding: 6px; font-size: 14px; background: #1c1c21; color: #fff; border: 1px solid #55555f; border-radius: 4px; }
+      .kspwebWindow .kw-check { display: flex; align-items: center; gap: 8px; } .kspwebWindow input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: #ffb400; }
+      .kspwebWindow dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 10px 0; } .kspwebWindow dt { color: #b9b9c2; } .kspwebWindow dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      .kspwebWindow button { min-height: 34px; padding: 4px 12px; font-size: 14px; background: #3d3d47; color: #fff; border: 1px solid #6c6c78; border-radius: 4px; cursor: pointer; } .kspwebWindow .kw-main { width: 100%; background: #ffb400; border-color: #ffb400; color: #1c1c21; font-weight: 600; } .kspwebWindow .kw-main[aria-pressed=true] { background: #e5532d; border-color: #e5532d; color: #fff; }
+      .kspwebWindow button:disabled { opacity: .5; } .kspwebWindow .kw-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; } .kspwebWindow summary { cursor: pointer; }
+      .kspwebWindow .kw-small { font-size: 13px; color: #b9b9c2; margin: 0; } .kspwebWindow .kw-status { margin: 8px 0; color: #ffd257; } .kspwebWindow .kw-status:empty { display: none; }` }));
+  }
+
   let planetWindow = null, planetLoop = 0;
   function crashNow(hit) {
     const { b } = hit, ship = PlanetMover.ship(), onIt = ship && ship.body === b.body && (ship.landed || ship.height < 50000);
@@ -99,17 +114,7 @@
       el("p", { className: "kw-small", textContent: "Everything is back to normal after you reload the page. Save before you break things. Based on Celestial Body Mover by Clayel." }));
     win.setAttribute("role", "dialog");
     win.setAttribute("aria-label", "Planet mover");
-    // Keep clicks and keys in this window away from the game.
-    for (const type of ["mousedown", "mouseup", "click", "wheel", "keydown", "keyup", "keypress"]) win.addEventListener(type, (e) => { if (e.key !== "F8") e.stopPropagation(); });
-    win.append(el("style", { textContent: `
-      #kspwebPlanets { position: fixed; top: 60px; left: 60px; z-index: 3000; width: 310px; max-width: calc(100vw - 32px); max-height: calc(100vh - 80px); overflow: auto; box-sizing: border-box; padding: 16px; background: rgba(38,38,44,.96); color: #ececec; border: 1px solid #55555f; border-radius: 6px; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
-      #kspwebPlanets h2 { margin: 0 0 6px; font-size: 18px; color: #ffb400; } #kspwebPlanets p { margin: 0 0 10px; font-size: 14px; } #kspwebPlanets label { display: block; margin: 10px 0; }
-      #kspwebPlanets select, #kspwebPlanets input[type=range] { display: block; width: 100%; margin: 4px 0 0; accent-color: #ffb400; } #kspwebPlanets select { padding: 6px; font-size: 14px; background: #1c1c21; color: #fff; border: 1px solid #55555f; border-radius: 4px; }
-      #kspwebPlanets .kw-check { display: flex; align-items: center; gap: 8px; } #kspwebPlanets input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: #ffb400; }
-      #kspwebPlanets dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 10px 0; } #kspwebPlanets dt { color: #b9b9c2; } #kspwebPlanets dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
-      #kspwebPlanets button { min-height: 34px; padding: 4px 12px; font-size: 14px; background: #3d3d47; color: #fff; border: 1px solid #6c6c78; border-radius: 4px; cursor: pointer; } #kspwebPlanets .kw-main { width: 100%; background: #ffb400; border-color: #ffb400; color: #1c1c21; font-weight: 600; } #kspwebPlanets .kw-main[aria-pressed=true] { background: #e5532d; border-color: #e5532d; color: #fff; }
-      #kspwebPlanets button:disabled { opacity: .5; } #kspwebPlanets .kw-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; } #kspwebPlanets summary { cursor: pointer; }
-      #kspwebPlanets .kw-small { font-size: 13px; color: #b9b9c2; margin: 0; } #kspwebPlanets .kw-status { margin: 8px 0; color: #ffd257; } #kspwebPlanets .kw-status:empty { display: none; }` }));
+    dressWindow(win, "F8");
     win.refresh = refresh;
     document.body.append(win);
     planetWindow = win;

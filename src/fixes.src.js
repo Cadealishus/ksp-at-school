@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.5.1
+// @version      0.6.0
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
 // @run-at       document-start
@@ -217,6 +217,7 @@
   // nothing once the port ships good data.
   // ---------------------------------------------------------------------------
   const DRAG_DATA = /*DRAG_DATA*/{};
+  let gameContext = null;
   let gameModule = null;
 
   document.addEventListener("load", (e) => {
@@ -293,6 +294,7 @@
   // ---------------------------------------------------------------------------
   const CLOUDS = "/ksp/GameData/StockVolumetricClouds/Clouds/";
   const cloudTextures = [];
+  let cloudConfig = null; // the settings as they were, for the volumetric clouds
   function keepClouds() {
     const settings = findFile(CLOUDS + "clouds.cfg");
     if (!settings) return;
@@ -304,6 +306,7 @@
       n.nodes.forEach(prune);
     };
     const doc = MM.parse(text(contentOf(settings)));
+    cloudConfig = MM.parse(MM.print(doc));
     for (const list of doc.nodes) for (const layer of list.nodes) {
       if (!layer.nodes.some((c) => c.name === "layer2D")) continue;
       // The volumetric version does nothing in this build, the flat one works.
@@ -372,6 +375,7 @@
     } else if (/Scene Change : From LOADING/.test(line)) { // the main menu opens
       console.log = originalLog;
       attempt("mods", reportLoaded);
+      attempt("graphics", startGraphics);
     } else countLoaded(line);
   };
 
@@ -486,23 +490,42 @@
     return source.replace(/(= )_PlanetOpacity;/g, "$11.0 - _PlanetOpacity;");
   }
 
+  // ---------------------------------------------------------------------------
+  // Fix 11: rainbow rings on Kerbin from space
+  //
+  // The port draws planets without writing their depth. The next thing drawn is
+  // the far side of the atmosphere, which then shines through the planet, and
+  // there its formula runs into infinity, one color after the other. Moons also
+  // show through planets. A planet that is faded out (near the ground, where the
+  // real terrain takes over) must stay see-through, so it writes "far away".
+  // ---------------------------------------------------------------------------
+  const PLANET = /uniform[^;]*\b_rimColorRamp;/;
+  function solidPlanet(source) {
+    if (!PLANET.test(source) || !/uniform[^;]*\b_Opacity;/.test(source) || source.includes("gl_FragDepth")) return source;
+    return source.replace(/(\bSV_Target0\.w = _Opacity;)/i, "$1\n    gl_FragDepth = _Opacity < 0.5 ? 1.0 : gl_FragCoord.z;");
+  }
+
   if (window.WebGL2RenderingContext) {
     const gl = WebGL2RenderingContext.prototype;
     const PLACEHOLDER = /SV_TARGET0 = vec4\(0\.5, 0\.5, 0\.5, 1\.0\);\s*return;/i;
-    const placeholders = new WeakSet();
-    let usingPlaceholder = false;
+    const placeholders = new WeakSet(), planets = new WeakSet();
+    let usingPlaceholder = false, usingPlanet = false;
     const { shaderSource, attachShader, useProgram } = gl;
 
     gl.shaderSource = function (shader, source) {
+      if (!gameContext) { gameContext = this; Flames.watch(this); }
       if (PLACEHOLDER.test(source)) placeholders.add(shader);
-      return shaderSource.call(this, shader, showWater(unswapShader(source)));
+      const fixed = solidPlanet(showWater(unswapShader(source)));
+      if (fixed.includes("gl_FragDepth = _Opacity")) planets.add(shader);
+      return shaderSource.call(this, shader, fixed);
     };
     gl.attachShader = function (program, shader) {
-      if (placeholders.has(shader)) placeholders.add(program);
+      for (const kind of [placeholders, planets]) if (kind.has(shader)) kind.add(program);
       return attachShader.call(this, program, shader);
     };
     gl.useProgram = function (program) {
       usingPlaceholder = !!program && placeholders.has(program);
+      usingPlanet = !!program && planets.has(program);
       return useProgram.call(this, program);
     };
     for (const name of ["drawElements", "drawArrays", "drawElementsInstanced", "drawArraysInstanced"]) {
@@ -510,6 +533,13 @@
       gl[name] = function (a, b, c, d, e) {
         if (usingPlaceholder && this.isEnabled(this.BLEND) && this.getParameter(this.BLEND_SRC_RGB) === this.ONE &&
             this.getParameter(this.BLEND_DST_RGB) === this.ONE) return;
+        if (usingPlanet) {
+          const solid = this.getParameter(this.DEPTH_WRITEMASK);
+          if (!solid) this.depthMask(true);
+          draw.call(this, a, b, c, d, e);
+          if (!solid) this.depthMask(false);
+          return Frame.planetDone();
+        }
         return draw.call(this, a, b, c, d, e);
       };
     }

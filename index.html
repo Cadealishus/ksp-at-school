@@ -80,7 +80,7 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
     <div class="get">
       <p>One small script for the <a href="https://ksp.ishotupa.school/ksp/">browser port of Kerbal Space Program</a>. The VAB gets its walls back, fuel stops doubling, and air slows you down again. You can also import part mods and push planets around.</p>
       <a class="button" href="https://ksp.ishotupa.school/ksp/" target="_blank" rel="noopener">Play KSP</a>
-      <p class="small">Opens the game on its own site. First time here? <a href="#install">Set up the fixes</a> (version <span id="version">0.5.1</span>).</p>
+      <p class="small">Opens the game on its own site. First time here? <a href="#install">Set up the fixes</a> (version <span id="version">0.6.0</span>).</p>
     </div>
   </header>
 
@@ -104,7 +104,8 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
       <div><dt>F5 and other keys</dt><dd>F5 quicksaves instead of reloading the page. Hold F9 for about a second to load.</dd></div>
       <div><dt>Text boxes</dt><dd>Ctrl+click a text box (Cmd+click on a Mac) to type in it, then press Enter.</dd></div>
       <div><dt>Mod toggles</dt><dd>Mods you turn off in the launcher stay off. kOS always stays on, because the main menu breaks without it.</dd></div>
-      <div><dt>Clouds</dt><dd>Turn on EVE in the launcher and Kerbin has clouds in the sky. They don’t show up properly from space yet.</dd></div>
+      <div><dt>Rainbow Kerbin</dt><dd>From space, Kerbin had red, yellow and blue rings on it. The far side of its atmosphere was shining through the planet.</dd></div>
+      <div><dt>EVE clouds</dt><dd>With EVE turned on in the launcher, no clouds showed up. Now they do, but the 3D clouds below look better and don’t need EVE.</dd></div>
       <div><dt>Broken models with lots of parts</dt><dd>Once the game used more than 2 GB of memory, new models and textures could come out broken or missing. Now they load.</dd></div>
       <div><dt>Closing the tab by accident</dt><dd>The browser asks first while the game is running.</dd></div>
     </dl>
@@ -120,6 +121,16 @@ footer { padding-top: 3.5rem; padding-bottom: 3rem; }
       <input type="range" min="0" max="100" value="50" aria-label="Slide to compare the sea without and with the script">
     </figure>
     <p class="cap">Those bumps on the left are the bottom of the ocean.</p>
+  </section>
+
+  <section>
+    <h2>3D clouds and re-entry flames</h2>
+    <figure class="shot"><img src="img/clouds.jpg" width="1010" height="500" loading="lazy" alt="A small rocket on the launchpad under a blue sky with puffy white clouds.">
+    <figcaption>The launchpad, on the lowest setting.</figcaption></figure>
+    <p>Kerbin has real clouds you can fly through: on the launchpad, from a plane and from orbit. Come back too fast and glowing air wraps around your ship.</p>
+    <figure class="shot"><img src="img/flames.jpg" width="1010" height="500" loading="lazy" alt="The same rocket falling back to Kerbin, wrapped in glowing orange flames."></figure>
+    <p>Press <strong>F7</strong> in the game to pick the quality or turn them off. The clouds start on Low, because they are heavy work for a school computer.</p>
+    <p>The cloud model comes from <a href="https://github.com/takram-design-engineering/three-geospatial/tree/main/packages/clouds">three-clouds</a> by Shota Matsuda. The flames were inspired by the mod Firefly.</p>
   </section>
 
   <section>
