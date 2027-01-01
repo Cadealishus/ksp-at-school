@@ -4,9 +4,9 @@ A userscript that fixes bugs in the browser port of Kerbal Space Program at `ksp
 
 It also adds:
 
-- **3D clouds (F7):** real volumetric clouds on Kerbin, with four quality levels. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda.
-- **Firefly re-entry effects (F7):** a port of [Firefly](https://github.com/M1rageDev/Firefly) by MirageDev. The heat shield glows, and the plasma trail grows out of the real shape of your ship. Import your own Firefly zip under "My mods" to use its sparks and smoke too. Scorch marks stay on the side that took the heat, after [BurnMarks](https://github.com/CritZitGaming/KSP-BurnMarks) by CritZitGaming.
-- **New main menu:** Kerbin with real air, sharp clouds, a night side and northern lights, in front of a nebula. F7 turns it off.
+- **3D clouds (Tab or F7):** real volumetric clouds on Kerbin, with four quality levels. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda.
+- **Firefly re-entry effects (Tab or F7):** a port of [Firefly](https://github.com/M1rageDev/Firefly) by MirageDev. The heat shield glows, and the plasma trail grows out of the real shape of your ship. Import your own Firefly zip under "My mods" to use its sparks and smoke too. Scorch marks stay on the side that took the heat, after [BurnMarks](https://github.com/CritZitGaming/KSP-BurnMarks) by CritZitGaming.
+- **New main menu:** Kerbin with real air, sharp clouds, a night side and northern lights, in front of a nebula. Tab or F7 opens the settings to turn it off.
 - **My mods:** import part mods such as ReStock from their normal zip. Models, textures and configs work. Plugin code (`.dll`) does not.
 - **Planet mover (F8):** push planets and moons with your engines, and crash them into each other. Based on [Celestial Body Mover](https://github.com/Clayell/CelestialBodyMover) by Clayel.
 
@@ -27,7 +27,7 @@ This is an unofficial fan project. It contains no game files.
 | `src/game.js` | Reads the game's fields and calls its functions by their C# name |
 | `src/planets.js`, `src/planetwindow.js`, `src/boom.js` | The planet mover, its window and the explosions |
 | `src/clouds/`, `src/flames/`, `src/space/` | The 3D clouds, the re-entry flames and the main menu: shaders and the code that runs them |
-| `src/frame.js`, `src/gltools.js`, `src/graphics.js` | Painting into the game's picture, and the F7 window |
+| `src/frame.js`, `src/gltools.js`, `src/graphics.js` | Painting into the game's picture, and the graphics window |
 | `src/bookmark.js` | The code inside the bookmark |
 | `src/drag-measurements.json` | Part shapes measured from the part models |
 | `src/make.js` | Builds the script and puts the version and bookmark on the pages |

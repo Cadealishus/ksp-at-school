@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.8.0
+// @version      0.8.1
 // @license      GPL-3.0-only
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
@@ -164,6 +164,7 @@
   for (const type of ["keydown", "keypress", "keyup"]) {
     window.addEventListener(type, (e) => {
       if (!gameRunning() || !isTypingBar(e.target)) return;
+      if (/^(Tab|F7|F8)$/.test(e.key) && e.target.closest(".kspwebWindow")) return; // these open and close the windows of this script
       e.stopImmediatePropagation();
       if (type === "keydown" && e.key === "Enter" && e.target.tagName === "INPUT") e.target.blur();
     }, true);
