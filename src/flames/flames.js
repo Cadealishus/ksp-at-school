@@ -215,7 +215,7 @@
     const places = new WeakMap(), details = new WeakMap(); // matrix slot -> its last value, program -> what it is
     function watch(context) {
       gl = context;
-      const { getUniformLocation, uniform4fv, drawElements, bindBuffer, vertexAttribPointer } = gl;
+      const { getUniformLocation, drawElements, bindBuffer, vertexAttribPointer } = gl;
       gl.bindBuffer = function (kind, buffer) {
         if (kind === gl.ARRAY_BUFFER) bound = buffer;
         return bindBuffer.call(gl, kind, buffer);
@@ -230,8 +230,10 @@
         return slot;
       };
       gl.uniform4fv = function (slot, data, from = 0, count = 0) {
+        if (from < 0) from += 2 ** 30; // the game's memory above 2 GB, see "Fix 10"
         const kept = slot && places.get(slot);
         if (kept) { const end = from + Math.min(16, count || data.length - from); for (let i = from, k = 0; i < end; i++, k++) kept[k] = data[i]; }
+        const { uniform4fv } = WebGL2RenderingContext.prototype;
         return count ? uniform4fv.call(gl, slot, data, from, count) : uniform4fv.call(gl, slot, data);
       };
       gl.drawElements = function (kind, count, type, from) {

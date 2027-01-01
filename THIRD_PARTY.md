@@ -64,9 +64,17 @@ SOFTWARE.
 
 No code or art from blackrack's volumetric clouds or EVE is in this repository. The script reads cloud heights and wind speed from the `clouds.cfg` that is already part of the game.
 
+## Part mods in the list
+
+The zips and pictures in `mods/` are part mods by other people. Their licenses allow sharing them. [mods/CREDITS.md](mods/CREDITS.md) names every mod with its authors, its license and its page. They are not under this project's GPL-3.0 license: each one keeps its own.
+
+Every zip was changed in January 2027 to make it smaller. Plugins, source code and files that no part uses were taken out. Models were saved with 16-bit numbers and textures as WebP. Each zip has a note about the changes and, if the mod came with them, its own license and readme files in `about/`.
+
+Is one of these yours, and would you like it gone? Open an issue and it will be taken out.
+
 ## Mods you import
 
-This repository contains no mod files. ReStock, BDArmory and other mods have their own licenses. You download them from their own pages, and they stay in your browser.
+Some mods may not be copied, such as ReStock and the Near Future mods. The list only links to them. You download them from their own pages, and they stay in your browser.
 
 ## Firefly
 

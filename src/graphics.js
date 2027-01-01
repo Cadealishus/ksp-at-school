@@ -20,11 +20,34 @@
     Space.on = GRAPHICS.menu === "on";
     Frame.add(Clouds, Space, Flames);
     Frame.start(gameContext);
+    attempt("menu button", menuButton);
     try {
-      if (localStorage.getItem("kspwebGraphicsHint") === "3") return;
-      localStorage.setItem("kspwebGraphicsHint", "3");
-      note("New: 3D clouds, re-entry flames and a main menu with real air and northern lights! Press Tab to turn them up or down.", 15);
+      if (localStorage.getItem("kspwebGraphicsHint") === "4") return;
+      localStorage.setItem("kspwebGraphicsHint", "4");
+      note("New: hundreds of part mods! You find them in the launcher, under “My mods”. Press Tab for graphics and the stock parts switch.", 15);
     } catch (_) { /* a private window can't remember it, so don't nag */ }
+  }
+
+  // A button in the corner of the main menu, for everyone who doesn't know Tab.
+  function menuButton() {
+    const button = el("button", { id: "kspwebMenuButton", hidden: true, textContent: "Graphics and mods (Tab)", onclick: () => { button.blur(); if (!graphicsWindow) toggleGraphics(); } });
+    button.style.cssText = "position:fixed;top:16px;right:16px;z-index:2999;min-height:38px;padding:6px 14px;border:1px solid #6c6c78;border-radius:4px;background:rgba(38,38,44,.9);color:#ececec;font:14px system-ui,sans-serif;cursor:pointer";
+    button.append(el("style", { textContent: "#kspwebMenuButton[hidden] { display: none } #kspwebMenuButton:hover { border-color: #ffb400 !important }" }));
+    for (const type of ["mousedown", "mouseup", "click", "keydown", "keyup"]) button.addEventListener(type, (e) => { if (e.key !== "Tab" && e.key !== "F7") e.stopPropagation(); });
+    document.body.append(button);
+    setInterval(() => {
+      let menu = false;
+      try { menu = Clouds.scene() === 2; } catch (_) { /* between two scenes */ }
+      button.hidden = !menu || !!graphicsWindow;
+    }, 500);
+  }
+
+  // Parts are loaded before the menu shows up, so this needs a fresh start.
+  function stockChoice() {
+    const before = stockOnly(), box = el("input", { type: "checkbox", checked: before, onchange: () => { setStockOnly(box.checked); again.hidden = !gameModule || box.checked === before; } });
+    const again = el("div", { hidden: true }, el("p", { className: "kw-small", textContent: "This counts from the next start. Save your flight first." }),
+      el("div", { className: "kw-buttons" }, el("button", { textContent: "Restart the game", onclick: () => location.reload() })));
+    return el("div", {}, el("label", { className: "kw-check" }, box, "Stock parts only (loads faster)"), again);
   }
 
   let graphicsWindow = null, openedWithTab = false;
@@ -35,16 +58,17 @@
       return select;
     };
     const speed = el("p", { className: "kw-status" });
-    const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics" }),
+    const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics and mods" }),
       el("label", {}, "3D clouds on Kerbin", choice("clouds", [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["ultra", "Ultra"]])),
       el("label", {}, "Re-entry effects (Firefly)", choice("flames", [["off", "Off"], ["low", "Low"], ["on", "High"]])),
       el("label", {}, "Scorch marks after re-entry", choice("scorch", [["on", "On"], ["off", "Off"]])),
       el("label", {}, "Main menu with air, aurora and glow", choice("menu", [["on", "On"], ["off", "Off"]])),
       gameModule ? speed : "",
+      stockChoice(),
       el("p", { className: "kw-small", textContent: gameModule ? "Pick the highest setting that still feels smooth. Changes work right away." : "In the game, press Tab to open this again." }),
       el("div", { className: "kw-buttons" }, el("button", { textContent: gameModule ? "Close (Tab)" : "Close", onclick: toggleGraphics })));
     win.setAttribute("role", "dialog");
-    win.setAttribute("aria-label", "Graphics");
+    win.setAttribute("aria-label", "Graphics and mods");
     dressWindow(win, "F7");
     document.body.append(win);
     graphicsWindow = win;

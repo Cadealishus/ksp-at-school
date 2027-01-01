@@ -1,77 +1,83 @@
-// Minimal reader for KSP .mu models: transforms, meshes, tags and animations.
-"use strict";
-class Reader {
-  constructor(buf) { this.b = buf; this.o = 0; }
-  u8() { return this.b.readUInt8(this.o++); }
-  i32() { const v = this.b.readInt32LE(this.o); this.o += 4; return v; }
-  f32() { const v = this.b.readFloatLE(this.o); this.o += 4; return v; }
-  floats(n) { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = this.f32(); return a; }
-  skip(n) { this.o += n; }
-  str() { let n = 0, s = 0, c; do { c = this.u8(); n |= (c & 127) << s; s += 7; } while (c & 128); const t = this.b.toString("utf8", this.o, this.o + n); this.o += n; return t; }
-}
-function mesh(r) {
-  if (r.i32() !== 13) throw new Error("mesh start expected at " + r.o);
-  const nv = r.i32(); r.i32();
-  const m = { verts: new Float32Array(0), tris: [], weights: null, bind: null };
-  for (;;) {
-    const t = r.i32();
-    if (t === 22) return m;
-    if (t === 14) { m.verts = new Float32Array(nv * 3); for (let i = 0; i < nv * 3; i++) m.verts[i] = r.f32(); }
-    else if (t === 15 || t === 16) r.skip(nv * 8);
-    else if (t === 17) r.skip(nv * 12);
-    else if (t === 18) r.skip(nv * 16);
-    else if (t === 19) { const n = r.i32(); for (let i = 0; i < n; i++) m.tris.push(r.i32()); }
-    else if (t === 20) { m.weights = []; for (let i = 0; i < nv; i++) { const w = []; for (let k = 0; k < 4; k++) w.push([r.i32(), r.f32()]); m.weights.push(w); } }
-    else if (t === 21) { const n = r.i32(); m.bind = []; for (let i = 0; i < n; i++) m.bind.push(r.floats(16)); }
-    else if (t === 32) r.skip(nv * 4);
-    else throw new Error("mesh entry " + t);
-  }
-}
-function animation(r) {
-  const clips = [], n = r.i32();
-  for (let i = 0; i < n; i++) {
-    const c = { name: r.str(), curves: [] }; r.skip(24); r.i32();
-    const k = r.i32();
-    for (let j = 0; j < k; j++) {
-      const cv = { path: r.str(), prop: r.str(), keys: [] }; r.skip(12);
-      const q = r.i32(); for (let z = 0; z < q; z++) { cv.keys.push(r.floats(4)); r.i32(); }
-      c.curves.push(cv);
+// Reads a .mu model: its objects, and which material and textures each of them wears.
+const readModel = (bytes) => {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), decoder = new TextDecoder();
+  let p = 0;
+  const int = () => { p += 4; return view.getInt32(p - 4, true); }, float = () => { p += 4; return view.getFloat32(p - 4, true); }, skip = (n) => { p += n; };
+  const string = () => { let n = 0, shift = 0, b; do { b = bytes[p++]; n |= (b & 127) << shift; shift += 7; } while (b & 128); p += n; return decoder.decode(bytes.subarray(p - n, p)); };
+  const floats = (n) => Array.from({ length: n }, float);
+  if (int() !== 76543) throw new Error("not a .mu model");
+  const version = int(); string();
+  const materials = [], textures = [];
+  function mesh() {
+    const m = { points: null, faces: [] };
+    if (int() !== 13) throw new Error("bad mesh");
+    const count = int(); skip(4);
+    for (let type; (type = int()) !== 22;) {
+      if (type === 14) { m.points = new Float32Array(count * 3); for (let i = 0; i < count * 3; i++) m.points[i] = float(); }
+      else if (type === 15 || type === 16) { if (type === 15) m.uvAt = p; skip(count * 8); }
+      else if (type === 17) skip(count * 12);
+      else if (type === 18) skip(count * 16);
+      else if (type === 19) { const n = int(), f = new Uint32Array(n); for (let i = 0; i < n; i++) f[i] = int(); m.faces.push(f); }
+      else if (type === 20) skip(count * 32);
+      else if (type === 21) skip(int() * 64);
+      else if (type === 32) skip(count * 4);
+      else throw new Error("unknown mesh part " + type);
     }
-    clips.push(c);
+    return m;
   }
-  r.str(); r.u8(); return clips;
-}
-function object(r, ver) {
-  const o = { name: r.str(), pos: r.floats(3), rot: r.floats(4), scl: r.floats(3), kids: [], tag: "", layer: 0 };
-  if (r.wide) r.skip(4); // some older files store a 4th scale value
-  while (r.o + 4 <= r.b.length) {
-    const t = r.i32();
-    if (t === 0) o.kids.push(object(r, ver));
-    else if (t === 1) return o;
-    else if (t === 2) o.anim = animation(r);
-    else if (t === 3) { r.u8(); mesh(r); }
-    else if (t === 25) { r.skip(2); mesh(r); }
-    else if (t === 4) r.skip(16); else if (t === 26) r.skip(17);
-    else if (t === 5) r.skip(24); else if (t === 27) r.skip(25);
-    else if (t === 6) r.skip(24); else if (t === 28) r.skip(25);
-    else if (t === 29) r.skip(76);
-    else if (t === 7) o.mesh = mesh(r);
-    else if (t === 8) { o.rend = true; if (ver > 0) r.skip(2); r.skip(4 * r.i32()); }
-    else if (t === 9) { o.rend = true; r.skip(4 * r.i32()); r.skip(29); const n = r.i32(); o.bones = []; for (let i = 0; i < n; i++) o.bones.push(r.str()); o.mesh = mesh(r); }
-    else if (t === 24) { o.tag = r.str(); o.layer = r.i32(); }
-    else if (t === 23) r.skip(ver > 1 ? 36 : 32);
-    else if (t === 30) r.skip(41);
-    else if (t === 31) r.skip(1 + 4 + 12 + 8 + 16 + 1 + 8 + 8 + 8 + 36 + 12 + 2 + 80 + 24 + 4 + 24 + 4 + 2 + 12 + 4 + 12);
-    else if (t === 10 || t === 12) { r.o = r.b.length; return o; } // materials come last
-    else throw new Error("object entry " + t + " at " + r.o);
+  const list = () => Array.from({ length: int() }, int);
+  function material() {
+    const m = { name: string(), textures: {} };
+    const texture = (key) => { m.textures[key] = int(); skip(16); };
+    if (version >= 4) {
+      m.shaderAt = p; m.shader = string(); m.shaderEnd = p;
+      for (let n = int(); n > 0; n--) { const key = string(), type = int(); if (type < 2) skip(16); else if (type < 4) skip(4); else texture(key); }
+      return m;
+    }
+    const type = int(), T = "t", C = "c", F = "f";
+    const has = { 1: [T], 2: [T, C, F], 3: [T, "b"], 4: [T, "b", C, F], 5: [T, "e", C], 6: [T, C, F, "e", C], 7: [T, "b", C, F, "e", C], 8: [T, F], 9: [T, "b", F], 10: [T], 11: [T, F, C, F], 12: [T, C], 13: [T, C], 14: [T, C, F], 15: [T, C, F] }[type];
+    if (!has) throw new Error("unknown material " + type);
+    for (const x of has) if (x === F) skip(4); else if (x === C) skip(16); else texture({ t: "_MainTex", b: "_BumpMap", e: "_Emissive" }[x]);
+    return m;
   }
-  return o;
-}
-module.exports = function parse(buf) {
-  const go = (wide) => {
-    const r = new Reader(buf); r.wide = wide;
-    if (r.i32() !== 76543) throw new Error("not a .mu file");
-    const ver = r.i32(); r.str(); return object(r, ver);
-  };
-  try { return go(false); } catch (e) { try { return go(true); } catch (_) { throw e; } }
+  function animation() {
+    for (let clips = int(); clips > 0; clips--) {
+      string(); skip(12 + 12 + 4);
+      for (let curves = int(); curves > 0; curves--) { string(); string(); int(); skip(8); skip(int() * 20); }
+    }
+    string(); skip(1);
+  }
+  function object(parent) {
+    const o = { name: string(), parent, position: floats(3), turn: floats(4), scale: floats(3), children: [], wears: [], mesh: null };
+    if (version < 3) skip(4);
+    while (p < bytes.length) {
+      const type = int();
+      if (type === 1) break;
+      if (type === 0) o.children.push(object(o));
+      else if (type === 2) animation();
+      else if (type === 3) { skip(1); mesh(); }
+      else if (type === 4) skip(16);
+      else if (type === 5) skip(24);
+      else if (type === 6) skip(24);
+      else if (type === 7) o.mesh = mesh();
+      else if (type === 8) { if (version >= 1) skip(2); o.wears = list(); }
+      else if (type === 9) { o.wears = list(); skip(24 + 4 + 1); o.skinned = true; for (let n = int(); n > 0; n--) string(); o.mesh = mesh(); }
+      else if (type === 10) for (let n = int(); n > 0; n--) materials.push(material());
+      else if (type === 12) for (let n = int(); n > 0; n--) { textures.push(string()); skip(4); }
+      else if (type === 23) { skip(32); if (version > 1) skip(4); }
+      else if (type === 24) { o.tag = string(); o.layer = int(); }
+      else if (type === 25) { skip(2); mesh(); }
+      else if (type === 26) skip(17);
+      else if (type === 27) skip(25);
+      else if (type === 28) skip(25);
+      else if (type === 29) skip(76);
+      else if (type === 30) skip(41);
+      else if (type === 31) { skip(286); o.wears = [int()]; }
+      else throw new Error("unknown piece " + type + " in " + o.name);
+    }
+    return o;
+  }
+  const root = object(null);
+  for (const m of materials) for (const k in m.textures) m.textures[k] = textures[m.textures[k]] || null;
+  return { root, materials, textures };
 };

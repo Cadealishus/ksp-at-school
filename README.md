@@ -7,12 +7,13 @@ It also adds:
 - **3D clouds (Tab or F7):** real volumetric clouds on Kerbin, with four quality levels. The cloud model is ported from [three-clouds](https://github.com/takram-design-engineering/three-geospatial) by Shota Matsuda.
 - **Firefly re-entry effects (Tab or F7):** a port of [Firefly](https://github.com/M1rageDev/Firefly) by MirageDev. The heat shield glows, and the plasma trail grows out of the real shape of your ship. Import your own Firefly zip under "My mods" to use its sparks and smoke too. Scorch marks stay on the side that took the heat, after [BurnMarks](https://github.com/CritZitGaming/KSP-BurnMarks) by CritZitGaming.
 - **New main menu:** Kerbin with real air, sharp clouds, a night side and northern lights, in front of a nebula. Tab or F7 opens the settings to turn it off.
-- **My mods:** import part mods such as ReStock from their normal zip. Models, textures and configs work. Plugin code (`.dll`) does not.
+- **Part mods:** a list of several hundred part mods under "My mods". One click adds one. You can also import a mod's normal zip, such as ReStock. Models, textures and configs work. Plugin code (`.dll`) does not.
+- **Stock parts only:** a switch in the launcher and in the Tab window that starts the game without part mods, so it loads faster.
 - **Planet mover (F8):** push planets and moons with your engines, and crash them into each other. Based on [Celestial Body Mover](https://github.com/Clayell/CelestialBodyMover) by Clayel.
 
 Install it from https://cadealishus.github.io/ksp-at-school/. Use the bookmark, or [Tampermonkey](https://www.tampermonkey.net/) to have the fixes always on.
 
-This is an unofficial fan project. It contains no game files.
+This is an unofficial fan project. It contains no game files. The mods in the list belong to their authors, see [mods/CREDITS.md](mods/CREDITS.md).
 
 ## Files
 
@@ -23,6 +24,10 @@ This is an unofficial fan project. It contains no game files.
 | `kspweb-fixes.user.js` | The built script. Don't edit it, it gets overwritten |
 | `src/fixes.src.js` | The code of every fix. Edit this one |
 | `src/modulemanager.js`, `src/mods.js` | The mod importer: applies ModuleManager patches and adds a mod's files |
+| `src/standins.js` | Replaces common mod plugins with parts of the stock game, for example tank switching |
+| `src/drag.js` | Measures the drag of a mod's parts from their models |
+| `src/catalog.js`, `src/models.js` | The list of part mods, and how its small downloads are turned back into models and textures |
+| `mods/` | The part mods in the list, with pictures. See `mods/CREDITS.md` |
 | `src/known-modules.txt` | The part modules that are compiled into the port |
 | `src/game.js` | Reads the game's fields and calls its functions by their C# name |
 | `src/planets.js`, `src/planetwindow.js`, `src/boom.js` | The planet mover, its window and the explosions |

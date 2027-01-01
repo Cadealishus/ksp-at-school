@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.8.1
+// @version      0.9.0
 // @license      GPL-3.0-only
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*

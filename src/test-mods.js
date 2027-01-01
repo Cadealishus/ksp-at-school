@@ -28,7 +28,7 @@ const fs = require("fs"), assert = require("assert"), path = require("path");
   const page = { getElementById: () => null, readyState: "complete" }, noop = () => {};
   const api = new Function("store", "gameModule", "findFile", "note", "log", "document", "window", "localStorage",
     code + "\nreturn { MM, importZip, holdForMods, addPrepared, openZip, shrinkTexture, forgetAdded, filesIn, contentOf };")(
-    store, game, find, (t) => notes.push(t), (...a) => console.log("  log:", ...a), page, { addEventListener: noop }, { setItem: noop, getItem: () => "1" });
+    store, game, find, (t) => notes.push(t), (...a) => console.log("  log:", ...a), page, { addEventListener: noop }, { setItem: noop, getItem: (k) => (k === "kspwebMods" ? "1" : null) });
 
   const before = new Map(api.filesIn("/ksp/GameData/").map((f) => [f.path, f.node.usedBytes]));
   let t = Date.now();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KSPWeb Fixes
 // @namespace    kspweb-fixes
-// @version      0.8.1
+// @version      0.9.0
 // @license      GPL-3.0-only
 // @description  Bug fixes for KSPWeb: double fuel, missing drag, white VAB, invisible water, right-click menus, F5 quicksave, typing in text boxes, mod toggles, clouds. Also imports KSP mods from their zip.
 // @match        https://ksp.ishotupa.school/*
@@ -592,13 +592,36 @@
       return op === "@" ? hit : !hit;
     });
     const needs = (rule, mods) => split(rule, ",&").every((g) => g.split("|").some((x) => { x = x.trim(); const no = /^!/.test(x); const on = mods.has(x.replace(/^!/, "").toLowerCase()); return no ? !on : on; }));
+    // "key:NEEDS[mod]" on a single value: the bare key, or null if it is not wanted.
+    const wantedKey = (key, mods) => { const m = /^(.*?):NEEDS\[([^\]]*)\](.*)$/i.exec(key); return !m ? key : needs(m[2], mods) ? m[1] + m[3] : null; };
+    // "#$../MODULE[x]/key$" in a value stands for another value. path: the nodes from the top down to this one.
+    const filled = (v, path) => (v[0] !== "#" || !v.includes("$") ? v : v.slice(1).replace(/\$([^$]+)\$/g, (whole, where) => {
+      let at = [...path];
+      const steps = split(where.trim(), "/"), last = steps.pop();
+      if (steps[0] === "") { at = at.slice(0, 1); steps.shift(); }
+      for (const s of steps) {
+        if (s === "..") { at.pop(); continue; }
+        if (s[0] === "@" || !at.length) return whole;
+        const h = head(s), hits = at[at.length - 1].nodes.filter((c) => c.name === h.type && (!h.sel || wild(h.sel, value(c, "name") || "")) && (h.tags.HAS === undefined || has(c, h.tags.HAS)));
+        const next = hits[+(h.index || 0)]; if (!next) return whole;
+        at.push(next);
+      }
+      const m = /^([^,[]+)(?:,(\d+))?(?:\[(\d+)(?:,(.))?\])?$/.exec(last.trim());
+      if (!m || !at.length) return whole;
+      const hit = at[at.length - 1].vals.filter((x) => x[0] === m[1].trim())[+(m[2] || 0)];
+      return !hit ? whole : m[3] === undefined ? hit[1] : (hit[1].split(m[4] || ",")[+m[3]] || "").trim();
+    }));
+    const fillAll = (n, path) => { const here = [...path, n]; for (const v of n.vals) v[1] = filled(v[1], here); for (const c of n.nodes) fillAll(c, here); return n; };
     const pick = (list, index) => (index === "*" ? list : list.slice(+(index || 0)).slice(0, 1));
     const clean = (n, mods) => {
       const h = head(n.name);
-      return { name: h.type || n.name, vals: n.vals.map(([k, v]) => [k.replace(/^[%&]/, ""), v]), nodes: n.nodes.filter((c) => { const t = head(c.name).tags.NEEDS; return t === undefined || needs(t, mods); }).filter((c) => !/^[!-]/.test(c.name)).map((c) => clean(c, mods)) };
+      return { name: h.type || n.name, vals: n.vals.map(([k, v]) => [wantedKey(k, mods), v]).filter(([k]) => k !== null).map(([k, v]) => [k.replace(/^[%&]/, ""), v]), nodes: n.nodes.filter((c) => { const t = head(c.name).tags.NEEDS; return t === undefined || needs(t, mods); }).filter((c) => !/^[!-]/.test(c.name)).map((c) => clean(c, mods)) };
     };
-    const apply = (target, patch, mods) => {
-      for (const [raw, v] of patch.vals) {
+    const apply = (target, patch, mods, above = []) => {
+      const here = [...above, target];
+      for (const [key0, v0] of patch.vals) {
+        const raw = wantedKey(key0, mods), v = filled(v0, here);
+        if (raw === null) continue;
         const m = /^([@!\-%&]?)([^,\s]+?)\s*(?:,\s*([\d*]+))?\s*([+\-*/^!]?)$/.exec(raw);
         if (!m) { target.vals.push([raw, v]); continue; }
         const [, op, key, index, math] = m, hits = pick(target.vals.filter((x) => wild(key, x[0])), index);
@@ -613,13 +636,13 @@
       for (const p of patch.nodes) {
         const h = head(p.name);
         if (h.tags.NEEDS !== undefined && !needs(h.tags.NEEDS, mods)) continue;
-        if (!h.op) { target.nodes.push(clean(p, mods)); continue; }
+        if (!h.op) { const c = clean(p, mods); target.nodes.push(c); fillAll(c, here); continue; }
         const all = target.nodes.filter((c) => c.name === h.type && (!h.sel || wild(h.sel, value(c, "name") || "")) && (h.tags.HAS === undefined || has(c, h.tags.HAS)));
         const hits = pick(all, h.index);
         if (h.op === "!" || h.op === "-") target.nodes = target.nodes.filter((c) => !hits.includes(c));
-        else if (h.op === "@" || (h.op === "%" && hits.length)) hits.forEach((c) => apply(c, p, mods));
-        else if (h.op === "+" || h.op === "$") for (const c of hits) { const d = copy(c); apply(d, p, mods); target.nodes.push(d); }
-        else if (h.op === "%" || (h.op === "&" && !hits.length)) { const d = { name: h.type, vals: h.sel ? [["name", h.sel]] : [], nodes: [] }; apply(d, p, mods); target.nodes.push(d); }
+        else if (h.op === "@" || (h.op === "%" && hits.length)) hits.forEach((c) => apply(c, p, mods, here));
+        else if (h.op === "+" || h.op === "$") for (const c of hits) { const d = copy(c); target.nodes.push(d); apply(d, p, mods, here); }
+        else if (h.op === "%" || (h.op === "&" && !hits.length)) { const d = { name: h.type, vals: h.sel ? [["name", h.sel]] : [], nodes: [] }; target.nodes.push(d); apply(d, p, mods, here); }
       }
     };
       // Runs all patches over all config nodes, in ModuleManager's order.
@@ -645,7 +668,7 @@
           if (skip(t.node, p)) continue;
           hit = true; changed.add(t.file);
           if (h.op === "!" || h.op === "-") { t.file.nodes = t.file.nodes.filter((n) => n !== t.node); byType.set(h.type, byType.get(h.type).filter((x) => x !== t)); }
-          else if (h.op === "+" || h.op === "$") { const c = copy(t.node); apply(c, p, mods); t.file.nodes.push(c); add(t.file, c); }
+          else if (h.op === "+" || h.op === "$") { const c = copy(t.node); c.fresh = true; apply(c, p, mods); t.file.nodes.push(c); add(t.file, c); }
           else { apply(t.node, p, mods); t.node.patched = true; }
         }
         if (hit) applied++;
@@ -657,6 +680,432 @@
     const isPatch = (n) => /^[@+$%!\-|]/.test(n.name);
     return { parse, print, head, has, needs, wild, value, apply, run, plain, isPatch };
   })();
+
+  // Reads a .mu model: its objects, and which material and textures each of them wears.
+  const readModel = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), decoder = new TextDecoder();
+    let p = 0;
+    const int = () => { p += 4; return view.getInt32(p - 4, true); }, float = () => { p += 4; return view.getFloat32(p - 4, true); }, skip = (n) => { p += n; };
+    const string = () => { let n = 0, shift = 0, b; do { b = bytes[p++]; n |= (b & 127) << shift; shift += 7; } while (b & 128); p += n; return decoder.decode(bytes.subarray(p - n, p)); };
+    const floats = (n) => Array.from({ length: n }, float);
+    if (int() !== 76543) throw new Error("not a .mu model");
+    const version = int(); string();
+    const materials = [], textures = [];
+    function mesh() {
+      const m = { points: null, faces: [] };
+      if (int() !== 13) throw new Error("bad mesh");
+      const count = int(); skip(4);
+      for (let type; (type = int()) !== 22;) {
+        if (type === 14) { m.points = new Float32Array(count * 3); for (let i = 0; i < count * 3; i++) m.points[i] = float(); }
+        else if (type === 15 || type === 16) { if (type === 15) m.uvAt = p; skip(count * 8); }
+        else if (type === 17) skip(count * 12);
+        else if (type === 18) skip(count * 16);
+        else if (type === 19) { const n = int(), f = new Uint32Array(n); for (let i = 0; i < n; i++) f[i] = int(); m.faces.push(f); }
+        else if (type === 20) skip(count * 32);
+        else if (type === 21) skip(int() * 64);
+        else if (type === 32) skip(count * 4);
+        else throw new Error("unknown mesh part " + type);
+      }
+      return m;
+    }
+    const list = () => Array.from({ length: int() }, int);
+    function material() {
+      const m = { name: string(), textures: {} };
+      const texture = (key) => { m.textures[key] = int(); skip(16); };
+      if (version >= 4) {
+        m.shaderAt = p; m.shader = string(); m.shaderEnd = p;
+        for (let n = int(); n > 0; n--) { const key = string(), type = int(); if (type < 2) skip(16); else if (type < 4) skip(4); else texture(key); }
+        return m;
+      }
+      const type = int(), T = "t", C = "c", F = "f";
+      const has = { 1: [T], 2: [T, C, F], 3: [T, "b"], 4: [T, "b", C, F], 5: [T, "e", C], 6: [T, C, F, "e", C], 7: [T, "b", C, F, "e", C], 8: [T, F], 9: [T, "b", F], 10: [T], 11: [T, F, C, F], 12: [T, C], 13: [T, C], 14: [T, C, F], 15: [T, C, F] }[type];
+      if (!has) throw new Error("unknown material " + type);
+      for (const x of has) if (x === F) skip(4); else if (x === C) skip(16); else texture({ t: "_MainTex", b: "_BumpMap", e: "_Emissive" }[x]);
+      return m;
+    }
+    function animation() {
+      for (let clips = int(); clips > 0; clips--) {
+        string(); skip(12 + 12 + 4);
+        for (let curves = int(); curves > 0; curves--) { string(); string(); int(); skip(8); skip(int() * 20); }
+      }
+      string(); skip(1);
+    }
+    function object(parent) {
+      const o = { name: string(), parent, position: floats(3), turn: floats(4), scale: floats(3), children: [], wears: [], mesh: null };
+      if (version < 3) skip(4);
+      while (p < bytes.length) {
+        const type = int();
+        if (type === 1) break;
+        if (type === 0) o.children.push(object(o));
+        else if (type === 2) animation();
+        else if (type === 3) { skip(1); mesh(); }
+        else if (type === 4) skip(16);
+        else if (type === 5) skip(24);
+        else if (type === 6) skip(24);
+        else if (type === 7) o.mesh = mesh();
+        else if (type === 8) { if (version >= 1) skip(2); o.wears = list(); }
+        else if (type === 9) { o.wears = list(); skip(24 + 4 + 1); o.skinned = true; for (let n = int(); n > 0; n--) string(); o.mesh = mesh(); }
+        else if (type === 10) for (let n = int(); n > 0; n--) materials.push(material());
+        else if (type === 12) for (let n = int(); n > 0; n--) { textures.push(string()); skip(4); }
+        else if (type === 23) { skip(32); if (version > 1) skip(4); }
+        else if (type === 24) { o.tag = string(); o.layer = int(); }
+        else if (type === 25) { skip(2); mesh(); }
+        else if (type === 26) skip(17);
+        else if (type === 27) skip(25);
+        else if (type === 28) skip(25);
+        else if (type === 29) skip(76);
+        else if (type === 30) skip(41);
+        else if (type === 31) { skip(286); o.wears = [int()]; }
+        else throw new Error("unknown piece " + type + " in " + o.name);
+      }
+      return o;
+    }
+    const root = object(null);
+    for (const m of materials) for (const k in m.textures) m.textures[k] = textures[m.textures[k]] || null;
+    return { root, materials, textures };
+  };
+
+  // ---------------------------------------------------------------------------
+  // Drag shapes for the parts of imported mods
+  //
+  // The game photographs every new part from 6 sides to learn how much air it
+  // catches. In this port those pictures come out wrong (see fix 4), so this
+  // measures the model instead and writes the result into the part's config.
+  // ---------------------------------------------------------------------------
+  const multiply = (a, b) => { // 3x4 matrices, row by row
+    const m = new Float64Array(12);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) m[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + (c === 3 ? a[r * 4 + 3] : 0);
+    return m;
+  };
+  const placed = ([x, y, z, w], [px, py, pz], [sx, sy, sz]) => new Float64Array([
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y - z * w) * sy, 2 * (x * z + y * w) * sz, px,
+    2 * (x * y + z * w) * sx, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z - x * w) * sz, py,
+    2 * (x * z - y * w) * sx, 2 * (y * z + x * w) * sy, (1 - 2 * (x * x + y * y)) * sz, pz]);
+  function turnOf(degrees) { // the game turns around Z, then X, then Y
+    const [a, b, c] = degrees.map((d) => d * Math.PI / 360), [sx, cx, sy, cy, sz, cz] = [Math.sin(a), Math.cos(a), Math.sin(b), Math.cos(b), Math.sin(c), Math.cos(c)];
+    return [cy * sx * cz + sy * cx * sz, sy * cx * cz - cy * sx * sz, cy * cx * sz - sy * sx * cz, cy * cx * cz + sy * sx * sz];
+  }
+  // pieces: [{ model, place }], hidden: names of objects that don't show.
+  function measureDrag(pieces, hidden, SIZE = 96) {
+    const corners = [], low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    const walk = (o, above) => {
+      if (hidden.has(o.name) || o.tag === "Icon_Only" || o.tag === "Drag_Hidden") return;
+      const m = multiply(above, placed(o.turn, o.position, o.scale)), v = o.wears.length && o.mesh && o.mesh.points;
+      if (v && !o.skinned) for (const face of o.mesh.faces) for (const i of face) {
+        for (let r = 0; r < 3; r++) {
+          const c = m[r * 4] * v[i * 3] + m[r * 4 + 1] * v[i * 3 + 1] + m[r * 4 + 2] * v[i * 3 + 2] + m[r * 4 + 3];
+          corners.push(c); if (c < low[r]) low[r] = c; if (c > high[r]) high[r] = c;
+        }
+      }
+      for (const c of o.children) walk(c, m);
+    };
+    for (const { model, place } of pieces) walk(model.root, place);
+    if (!corners.length || corners.length > 4e6) return null;
+    const size = low.map((l, i) => Math.max(1e-3, high[i] - l)), sides = [];
+    for (const axis of [0, 1, 2]) {
+      const a = (axis + 1) % 3, b = (axis + 2) % 3, scaleA = SIZE / size[a], scaleB = SIZE / size[b], pixel = size[a] * size[b] / (SIZE * SIZE);
+      // Both directions at once: the nearest surface from the front and from the back.
+      const front = new Float32Array(SIZE * SIZE).fill(-Infinity), back = new Float32Array(SIZE * SIZE).fill(Infinity), frontFace = new Float32Array(SIZE * SIZE), backFace = new Float32Array(SIZE * SIZE);
+      for (let i = 0; i < corners.length; i += 9) {
+        const x0 = (corners[i + a] - low[a]) * scaleA, y0 = (corners[i + b] - low[b]) * scaleB, x1 = (corners[i + 3 + a] - low[a]) * scaleA, y1 = (corners[i + 3 + b] - low[b]) * scaleB, x2 = (corners[i + 6 + a] - low[a]) * scaleA, y2 = (corners[i + 6 + b] - low[b]) * scaleB;
+        const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if (Math.abs(area) < 1e-9) continue;
+        const u = [0, 1, 2].map((k) => corners[i + 3 + k] - corners[i + k]), w = [0, 1, 2].map((k) => corners[i + 6 + k] - corners[i + k]);
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], facing = Math.abs(n[axis]) / Math.hypot(...n);
+        const z0 = corners[i + axis], z1 = corners[i + 3 + axis], z2 = corners[i + 6 + axis];
+        const fromX = Math.max(0, Math.ceil(Math.min(x0, x1, x2) - 0.5)), toX = Math.min(SIZE - 1, Math.floor(Math.max(x0, x1, x2) - 0.5)), fromY = Math.max(0, Math.ceil(Math.min(y0, y1, y2) - 0.5)), toY = Math.min(SIZE - 1, Math.floor(Math.max(y0, y1, y2) - 0.5));
+        for (let y = fromY; y <= toY; y++) for (let x = fromX; x <= toX; x++) {
+          const px = x + 0.5, py = y + 0.5, e1 = ((px - x0) * (y2 - y0) - (x2 - x0) * (py - y0)) / area, e2 = ((x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)) / area;
+          if (e1 < 0 || e2 < 0 || e1 + e2 > 1) continue;
+          const z = z0 + e1 * (z1 - z0) + e2 * (z2 - z0), at = y * SIZE + x;
+          if (z > front[at]) { front[at] = z; frontFace[at] = facing; }
+          if (z < back[at]) { back[at] = z; backFace[at] = facing; }
+        }
+      }
+      let count = 0, blunt = 0, bluntBack = 0, deep = 0, deepBack = 0;
+      for (let i = 0; i < front.length; i++) if (front[i] > -Infinity) { count++; blunt += frontFace[i]; bluntBack += backFace[i]; deep = Math.max(deep, high[axis] - front[i]); deepBack = Math.max(deepBack, back[i] - low[axis]); }
+      const n = count || 1;
+      sides.push({ area: count * pixel, blunt: blunt / n, deep: deep + 0.1 }, { area: count * pixel, blunt: bluntBack / n, deep: deepBack + 0.1 });
+    }
+    return { sides, middle: low.map((l, i) => (l + high[i]) / 2), size };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stand-ins for the plugins most part mods need
+  //
+  // Plugin code can't run here, but much of what it does can be said with the
+  // game's own modules. B9PartSwitch's subtypes become the game's part variants,
+  // and every tank gets the fuel its default subtype would have.
+  // ---------------------------------------------------------------------------
+  const RENAMED = {
+    ModuleAnimateGenericExtra: "ModuleAnimateGeneric", FSanimateGeneric: "ModuleAnimateGeneric", ModuleStagedAnimation: "ModuleAnimateGeneric",
+    ModuleAnimatedDecoupler: "ModuleDecouple", ModuleAnimatedAnchoredDecoupler: "ModuleAnchoredDecoupler", ModuleRestockLaunchClamp: "LaunchClamp",
+    DMModuleScienceAnimate: "ModuleScienceExperiment", DMModuleScienceAnimateGeneric: "ModuleScienceExperiment",
+  };
+  const FUEL_SWITCHES = new Set(["InterstellarFuelSwitch", "FSfuelSwitch", "ModuleB9PartSwitch", "InterstellarMeshSwitch", "FSmeshSwitch", "FStextureSwitch2", "FStextureSwitch", "InterstellarTextureSwitch2", "InterstellarTextureSwitch", "ModuleB9PartInfo", "ModuleB9DisableTransform", "ModuleB9PropagateCopyEvents", "ModuleB9AssignUiGroups"]);
+  const REPLACED = new Set([...Object.keys(RENAMED), ...FUEL_SWITCHES]);
+  const isModule = (n, name) => n.name === "MODULE" && MM.value(n, "name") === name;
+  const all = (n, key) => n.vals.filter((v) => v[0] === key).map((v) => v[1]);
+  const number = (s, other = 0) => { const n = parseFloat(s); return Number.isFinite(n) ? n : other; };
+  const round = (n) => String(+n.toPrecision(7));
+  const setValue = (n, key, value) => { const v = n.vals.find((x) => x[0] === key); if (v) v[1] = value; else n.vals.push([key, value]); };
+  const COLORS = { white: "#ffffff", black: "#222222", red: "#c0392b", orange: "#f49841", yellow: "#f1c40f", green: "#3fa34d", blue: "#2e6fbf", gray: "#8a8a8a", grey: "#8a8a8a", brown: "#7a4b2a", gold: "#d4af37", silver: "#c0c0c0", purple: "#7d4bb5", pink: "#e58fb1", tan: "#c8b58a" };
+  function colorOf(text, other) {
+    const hex = /^#?([0-9a-f]{6})/i.exec(text || "");
+    if (hex) return "#" + hex[1].toLowerCase();
+    const name = Object.keys(COLORS).find((c) => (text || "").toLowerCase().includes(c));
+    return name ? COLORS[name] : other;
+  }
+
+  // About a part's models: the materials that use a picture, or that an object wears.
+  function wardrobe(part, modelOf) {
+    const models = part.nodes.filter((c) => c.name === "MODEL").map((c) => (MM.value(c, "model") || "").replace(/\\/g, "/")).map((path) => ({ path, model: modelOf(path) })).filter((m) => m.model);
+    const url = (path, file) => path.slice(0, path.lastIndexOf("/") + 1) + file.replace(/\.[^.]*$/, "");
+    const wear = new Map(); // material name -> { _MainTex: url, ... }
+    for (const { path, model } of models) for (const m of model.materials) if (!wear.has(m.name)) wear.set(m.name, Object.fromEntries(Object.entries(m.textures).filter(([, t]) => t).map(([k, t]) => [k, url(path, t)])));
+    const below = (o, deep, out) => { for (const i of o.wears) out.add(i); if (deep) for (const c of o.children) below(c, deep, out); return out; };
+    const objects = (o, name, out = []) => { if (o.name === name) out.push(o); for (const c of o.children) objects(c, name, out); return out; };
+    return {
+      wear, known: models.length > 0,
+      using: (file) => [...wear].filter(([, t]) => Object.values(t).some((u) => u.slice(u.lastIndexOf("/") + 1).toLowerCase() === file.toLowerCase())).map(([name]) => name),
+      on: (name, deep) => models.flatMap(({ model }) => objects(model.root, name).flatMap((o) => [...below(o, deep, new Set())].map((i) => model.materials[i] && model.materials[i].name)).filter(Boolean)),
+      has: (name) => models.some(({ model }) => objects(model.root, name).length > 0),
+    };
+  }
+
+  function addFuel(part, name, amount, maxAmount, world) {
+    if (!(maxAmount > 0) || (world.fuels.size && !world.fuels.has(name)) || part.nodes.some((c) => c.name === "RESOURCE" && MM.value(c, "name") === name)) return;
+    part.nodes.push({ name: "RESOURCE", vals: [["name", name], ["amount", round(amount)], ["maxAmount", round(maxAmount)]], nodes: [] });
+    part.extraCost = (part.extraCost || 0) + maxAmount * (world.fuels.get(name) || 0);
+  }
+  function applyData(part, change) { // what a subtype changes in the part's other modules
+    const who = change.nodes.find((c) => c.name === "IDENTIFIER"), data = change.nodes.find((c) => c.name === "DATA");
+    if (!who) return;
+    const is = (m) => m.name === "MODULE" && who.vals.every(([k, v]) => MM.value(m, k) === v);
+    if (/^false$/i.test(MM.value(change, "moduleActive") || "")) { part.nodes = part.nodes.filter((m) => !is(m)); return; }
+    const target = data && part.nodes.find(is);
+    if (!target) return;
+    for (const [k, v] of data.vals) setValue(target, k, v);
+    const names = new Set(data.nodes.map((c) => c.name));
+    target.nodes = target.nodes.filter((c) => !names.has(c.name)).concat(data.nodes);
+  }
+
+  // B9PartSwitch -> ModulePartVariants
+  function partVariants(part, world) {
+    const modules = part.nodes.filter((m) => isModule(m, "ModuleB9PartSwitch"));
+    if (!modules.length) return null;
+    const clothes = wardrobe(part, world.modelOf), moved = (s) => s.nodes.some((c) => c.name === "TRANSFORM" && c.vals.some(([k, v]) => /Offset$/.test(k) && v.split(",").some((x) => number(x) !== (k === "scaleOffset" ? 1 : 0))));
+    const switches = modules.map((m) => {
+      const subs = m.nodes.filter((c) => c.name === "SUBTYPE");
+      const first = subs.reduce((a, b) => (number(MM.value(b, "defaultSubtypePriority")) > number(MM.value(a, "defaultSubtypePriority")) ? b : a), subs[0]);
+      return { m, subs, first, managed: new Set(subs.flatMap((s) => all(s, "transform"))) };
+    }).filter((s) => s.first);
+    part.nodes = part.nodes.filter((m) => !modules.includes(m));
+    let mass = 0, cost = 0;
+    for (const s of switches) {
+      // The tank
+      const kids = switches.filter((k) => MM.value(k.m, "parentID") && MM.value(k.m, "parentID") === MM.value(s.m, "moduleID"));
+      const volume = number(MM.value(s.m, "baseVolume")) * number(MM.value(s.first, "volumeMultiplier"), 1) + number(MM.value(s.first, "volumeAdded")) + kids.reduce((n, k) => n + number(MM.value(k.first, "volumeAddedToParent")), 0);
+      const tank = world.tanks.get(MM.value(s.first, "tankType") || ""), fuels = new Map();
+      for (const r of [...(tank ? tank.nodes : []), ...s.first.nodes]) if (r.name === "RESOURCE") fuels.set(MM.value(r, "name"), { ...fuels.get(MM.value(r, "name")), ...Object.fromEntries(r.vals) });
+      for (const [name, r] of fuels) {
+        const most = volume * number(r.unitsPerVolume) + number(r.unitsAdded), full = [MM.value(s.first, "percentFilled"), MM.value(s.m, "percentFilled"), r.percentFilled].find((x) => x !== undefined);
+        addFuel(part, name, most * number(full, 100) / 100, most, world);
+      }
+      if (tank) { mass += volume * number(MM.value(tank, "tankMass")); cost += volume * number(MM.value(tank, "tankCost")); }
+      mass += s.subs.length < 2 ? number(MM.value(s.first, "addedMass")) : 0; cost += s.subs.length < 2 ? number(MM.value(s.first, "addedCost")) : 0;
+      for (const c of s.first.nodes) if (c.name === "MODULE") applyData(part, c);
+      // Subtypes that look different. One that moves pieces around can't be copied.
+      const look = (sub) => JSON.stringify([all(sub, "transform").sort(), sub.nodes.filter((c) => c.name === "TEXTURE" || c.name === "NODE")]);
+      const seen = new Set();
+      s.looks = [s.first, ...s.subs.filter((x) => x !== s.first && !moved(x))].filter((x) => { const k = look(x); return !seen.has(k) && seen.add(k); });
+    }
+    let sets = [[]];
+    for (const s of switches) {
+      const options = s.looks.length > 1 && sets.length * s.looks.length <= 24 ? s.looks : [s.first];
+      s.options = options;
+      sets = sets.flatMap((set) => options.map((o) => [...set, o]));
+    }
+    const shown = (set) => { // object name -> visible?
+      const out = new Map();
+      switches.forEach((s, i) => { const on = new Set(all(set[i], "transform")); for (const t of s.managed) out.set(t, (out.has(t) ? out.get(t) : true) && on.has(t)); });
+      return out;
+    };
+    const hidden = new Set([...shown(sets[0])].filter(([, on]) => !on).map(([t]) => t));
+    const pictures = (set) => { // material -> { _MainTex: url }
+      const out = new Map();
+      for (const sub of set) for (const t of sub.nodes) {
+        const to = t.name === "TEXTURE" && MM.value(t, "texture");
+        if (!to) continue;
+        const key = MM.value(t, "shaderProperty") || (MM.value(t, "isNormalMap") === "true" ? "_BumpMap" : "_MainTex"), now = MM.value(t, "currentTexture");
+        let on = [...all(t, "transform").flatMap((n) => clothes.on(n, false)), ...all(t, "baseTransform").flatMap((n) => clothes.on(n, true))];
+        if (!on.length) on = now ? clothes.using(now) : [...clothes.wear.keys()];
+        else if (now && clothes.using(now).some((n) => on.includes(n))) on = on.filter((n) => clothes.using(now).includes(n));
+        for (const name of new Set(on)) out.set(name, { ...out.get(name), [key]: to });
+      }
+      return out;
+    };
+    const english = (text, other) => (world.words.get(text) || (/^#/.test(text || "") ? other : text || other) || "").replace(/<[^>]*>/g, "");
+    const existing = part.nodes.find((m) => isModule(m, "ModulePartVariants"));
+    const objectsNode = (map) => ({ name: "GAMEOBJECTS", vals: [...map].map(([t, on]) => [t, String(on)]), nodes: [] });
+    if (existing) {
+      const map = shown(sets[0]);
+      if (map.size) for (const v of existing.nodes.filter((c) => c.name === "VARIANT")) { const o = v.nodes.find((c) => c.name === "GAMEOBJECTS"); if (o) for (const [t, on] of map) { if (MM.value(o, t) === undefined) o.vals.push([t, String(on)]); } else v.nodes.push(objectsNode(map)); }
+    } else if (sets.length > 1 || hidden.size) {
+      const dressed = sets.map(pictures), touched = new Map();
+      for (const d of dressed) for (const [name, t] of d) touched.set(name, new Set([...(touched.get(name) || []), ...Object.keys(t)]));
+      const nodes = new Set(sets.flat().flatMap((s) => s.nodes.filter((c) => c.name === "NODE" && MM.value(c, "position")).map((c) => MM.value(c, "name"))));
+      const names = new Set();
+      const variants = sets.map((set, i) => {
+        const chosen = set.filter((_, k) => switches[k].options.length > 1), words = chosen.map((s) => english(MM.value(s, "title"), MM.value(s, "name")));
+        let name = chosen.map((s) => MM.value(s, "name")).join(" ").replace(/[^\w .\-]/g, "") || "Basic";
+        while (names.has(name)) name += " 2";
+        names.add(name);
+        const first = [...chosen].reverse().map((s) => MM.value(s, "primaryColor")).find(Boolean), second = [...chosen].reverse().map((s) => MM.value(s, "secondaryColor")).find(Boolean), one = colorOf(first, ["#ffffff", "#8a8a8a", "#f49841", "#2e6fbf", "#3fa34d", "#c0392b"][i % 6]);
+        const v = { name: "VARIANT", vals: [["name", name], ["displayName", words.join(", ") || "Basic"], ["themeName", name], ["primaryColor", one], ["secondaryColor", colorOf(second, one)]], nodes: [] };
+        // The mass and cost are on top of the part's own.
+        const plus = (key) => set.reduce((n, s, k) => n + (switches[k].subs.length > 1 ? number(MM.value(s, key)) : 0), 0);
+        if (plus("addedMass")) v.vals.push(["mass", round(plus("addedMass"))]);
+        if (plus("addedCost")) v.vals.push(["cost", round(plus("addedCost"))]);
+        const map = shown(set);
+        if (map.size) v.nodes.push(objectsNode(map));
+        // A variant has to name the normal picture too, or the last choice stays on.
+        for (const [material, keys] of touched) {
+          const t = {}; for (const k of keys) { const u = (dressed[i].get(material) || {})[k] || (clothes.wear.get(material) || {})[k]; if (u) t[k] = u; }
+          if (Object.keys(t).length) v.nodes.push({ name: "TEXTURE", vals: [["materialName", material], ...Object.entries(t).map(([k, u]) => [k === "_MainTex" ? "mainTextureURL" : k, u])], nodes: [] });
+        }
+        const places = [];
+        for (const id of nodes) {
+          const key = "node_stack_" + id, normal = MM.value(part, key), own = set.flatMap((s) => s.nodes).find((c) => c.name === "NODE" && MM.value(c, "name") === id && MM.value(c, "position"));
+          if (!normal) continue;
+          const p = normal.split(",").map((x) => x.trim());
+          if (own) p.splice(0, 3, ...MM.value(own, "position").split(",").map((x) => x.trim()));
+          places.push([key, p.slice(0, 7).join(", ")]);
+        }
+        if (places.length) v.nodes.push({ name: "NODES", vals: places, nodes: [] });
+        return v;
+      });
+      part.nodes.push({ name: "MODULE", vals: [["name", "ModulePartVariants"], ["baseVariant", variants[0].vals[0][1]], ["useMultipleDragCubes", "false"]], nodes: variants });
+    }
+    if (mass) setValue(part, "mass", round(Math.max(1e-5, number(MM.value(part, "mass")) + mass)));
+    if (cost) part.extraCost = (part.extraCost || 0) + cost;
+    return hidden;
+  }
+
+  // Firespitter's and Interstellar's switches keep their options in lists: "a,b;c".
+  function listSwitches(part, world) {
+    for (const m of part.nodes.filter((c) => c.name === "MODULE" && /^(Interstellar|FS)fuelSwitch$/i.test(MM.value(c, "name") || ""))) {
+      const at = (key) => (MM.value(m, key) || "").split(";").map((s) => s.trim());
+      const names = at("resourceNames")[0].split(",").map((s) => s.trim()), most = at("resourceAmounts")[0].split(",").map((s) => number(s)), now = (at("initialResourceAmounts")[0] || "").split(",");
+      names.forEach((name, i) => { if (name && name !== "Structural") addFuel(part, name, number(now[i], most[i]), most[i], world); });
+      const mass = number(MM.value(m, "basePartMass")) + number(at("tankMass")[0]);
+      if (mass > 0) setValue(part, "mass", round(mass));
+      if (/^true$/i.test(MM.value(m, "displayCurrentTankCost") || "") || at("tankCost")[0]) part.extraCost = (part.extraCost || 0) + number(at("tankCost")[0]);
+    }
+    const mesh = part.nodes.find((c) => c.name === "MODULE" && /^(Interstellar|FS)meshSwitch$/i.test(MM.value(c, "name") || "")), hidden = new Set();
+    if (mesh && !part.nodes.some((c) => isModule(c, "ModulePartVariants"))) {
+      const sets = (MM.value(mesh, "objects") || "").split(";").map((s) => s.split(",").map((x) => x.trim()).filter(Boolean)), names = (MM.value(mesh, "objectDisplayNames") || "").split(";").map((s) => s.trim()), every = [...new Set(sets.flat())];
+      if (every.length && sets.length <= 24) {
+        for (const t of every) if (!sets[0].includes(t)) hidden.add(t);
+        part.nodes.push({ name: "MODULE", vals: [["name", "ModulePartVariants"], ["baseVariant", "1"], ["useMultipleDragCubes", "false"]], nodes: sets.map((set, i) => ({
+          name: "VARIANT", vals: [["name", String(i + 1)], ["displayName", (names[i] || set.join(", ") || "None").replace(/[<>]/g, "")], ["themeName", String(i + 1)], ["primaryColor", ["#ffffff", "#8a8a8a", "#f49841", "#2e6fbf", "#3fa34d", "#c0392b"][i % 6]], ["secondaryColor", "#ffffff"]],
+          nodes: [{ name: "GAMEOBJECTS", vals: every.map((t) => [t, String(set.includes(t))]), nodes: [] }] })) });
+      }
+    }
+    return hidden;
+  }
+
+  // Mod sounds are not imported, and some plume effects belong to a plugin.
+  const INTAKE = (part) => part.nodes.some((m) => m.name === "MODULE" && m.nodes.some((p) => p.name === "PROPELLANT" && MM.value(p, "name") === "IntakeAir"));
+  const isEngine = (m) => m.name === "MODULE" && /^ModuleEngines/.test(MM.value(m, "name") || "");
+  function stockEffects(part) {
+    let plume = part.vals.some(([k]) => /^fx_/.test(k));
+    const jet = INTAKE(part), big = part.nodes.some((m) => isEngine(m) && number(MM.value(m, "maxThrust")) > 150);
+    const visit = (n, event) => {
+      if (/^MODEL_MULTI_PARTICLE_PERSIST$/.test(n.name)) n.name = "MODEL_MULTI_PARTICLE";
+      if (/PARTICLE/.test(n.name) && !/SHURIKEN/.test(n.name)) plume = true;
+      if (/^AUDIO/.test(n.name)) for (const v of n.vals) if (v[0] === "clip" && v[1].includes("/") && !/^squad/i.test(v[1])) {
+        v[1] = /flameout|disengage|shutdown|fail/i.test(event) ? "sound_explosion_low" : /engage|ignit|start/i.test(event) ? "sound_vent_medium" : jet ? "sound_jet_deep" : /rcs/i.test(event) || !part.nodes.some(isEngine) ? "sound_rocket_mini" : big ? "sound_rocket_hard" : "sound_rocket_spurts";
+      }
+      for (const c of n.nodes) visit(c, /^(AUDIO|PREFAB_|MODEL_)/.test(c.name) ? event : c.name);
+    };
+    for (const n of part.nodes) if (n.name === "EFFECTS") visit(n, "");
+    if (plume) return;
+    // An engine whose flame was drawn by a plugin gets the game's own.
+    const engine = part.nodes.find(isEngine);
+    if (!engine || (jet && !big)) return;
+    const name = "kspwebPlume", solid = engine.nodes.some((p) => p.name === "PROPELLANT" && MM.value(p, "name") === "SolidFuel");
+    let effects = part.nodes.find((n) => n.name === "EFFECTS");
+    if (!effects) part.nodes.push(effects = { name: "EFFECTS", vals: [], nodes: [] });
+    const running = MM.value(engine, "runningEffectName"), at = MM.value(engine, "thrustVectorTransformName") || "thrustTransform";
+    const flame = { name: "PREFAB_PARTICLE", vals: [["prefabName", solid ? "fx_exhaustFlame_yellow" : big ? "fx_exhaustFlame_blue" : "fx_exhaustFlame_blue_small"], ["transformName", at], ["emission", "0.0 0.0"], ["emission", "0.05 0.0"], ["emission", "0.075 0.25"], ["emission", "1.0 1.25"], ["speed", "0.0 0.25"], ["speed", "1.0 1.0"], ["localOffset", "0, 0, 1"], ["localRotation", "1, 0, 0, -90"]], nodes: [] };
+    const group = effects.nodes.find((n) => n.name === (running || name));
+    if (group) group.nodes.push(flame);
+    else {
+      effects.nodes.push({ name: running || name, vals: [], nodes: [{ name: "AUDIO", vals: [["channel", "Ship"], ["clip", big ? "sound_rocket_hard" : "sound_rocket_spurts"], ["volume", "0.0 0.0"], ["volume", "1.0 1.0"], ["pitch", "0.0 0.2"], ["pitch", "1.0 1.0"], ["loop", "true"]], nodes: [] }, flame] });
+      if (!running) engine.vals.push(["runningEffectName", name]);
+    }
+    setValue(engine, "name", "ModuleEnginesFX");
+  }
+  // Fuels nobody defines. An engine that burns one stops the game from loading.
+  const unknownFuel = (part, world) => part.nodes.filter((m) => m.name === "MODULE" && /^Module(Engines|RCS)/.test(MM.value(m, "name") || "")).flatMap((m) => [MM.value(m, "resourceName"), ...m.nodes.filter((p) => p.name === "PROPELLANT").map((p) => MM.value(p, "name"))]).find((name) => name && !world.fuels.has(name));
+
+  // An intake or a converter for something nobody defines stops the loading too.
+  function knownFuels(part, world) {
+    const named = (n) => n.vals.find(([k]) => /^(resourceName|ablativeResource)$/i.test(k)) || (/RESOURCE$/.test(n.name) && n.vals.find(([k]) => k === "name"));
+    const known = (n) => {
+      const v = named(n);
+      if (!v || !v[1] || world.fuels.has(v[1])) return true;
+      const right = [...world.fuels.keys()].find((f) => f.toLowerCase() === v[1].toLowerCase());
+      if (right) v[1] = right;
+      return !!right;
+    };
+    part.nodes = part.nodes.filter((m) => {
+      const name = m.name === "MODULE" ? MM.value(m, "name") || "" : "";
+      if (!/^Module/.test(name) || /^Module(Engines|RCS)/.test(name)) return true;
+      const before = m.nodes.length;
+      m.nodes = m.nodes.filter(known);
+      return known(m) && (m.nodes.length === before || !/Converter|Generator/.test(name));
+    });
+  }
+
+  const ENGINE_TYPES = /^(Generic|SolidBooster|LiquidFuel|Piston|Turbine|ScramJet|Electric|Nuclear|MonoProp)$/;
+  // Returns the names of the pieces that the part's normal look leaves out.
+  function useStandIns(part, world) {
+    stockEffects(part);
+    knownFuels(part, world);
+    // An engine with a made-up type never finishes loading, so it would not start.
+    for (const m of part.nodes) if (isEngine(m)) for (const v of m.vals) if (v[0] === "EngineType" && !ENGINE_TYPES.test(v[1].trim()))
+      v[1] = /^mono/i.test(v[1]) ? "MonoProp" : /^elec/i.test(v[1]) ? "Electric" : /^solid/i.test(v[1]) ? "SolidBooster" : "Generic";
+    part.nodes = part.nodes.filter((r) => r.name !== "RESOURCE" || world.fuels.has(MM.value(r, "name")));
+    for (const m of part.nodes) if (m.name === "MODULE") { const name = m.vals.find((v) => v[0] === "name"); if (name && RENAMED[name[1]]) name[1] = RENAMED[name[1]]; }
+    const hidden = new Set([...(partVariants(part, world) || []), ...listSwitches(part, world)]);
+    part.nodes = part.nodes.filter((m) => m.name !== "MODULE" || !FUEL_SWITCHES.has(MM.value(m, "name")));
+    if (part.extraCost) setValue(part, "cost", round(number(MM.value(part, "cost")) + part.extraCost));
+    delete part.extraCost;
+    return hidden;
+  }
+
+  // The part's drag shape, for the game to use as it is.
+  function addDrag(part, hidden, modelOf, chute) {
+    // Some mods bring drag shapes of their own. The game skips broken ones.
+    part.nodes = part.nodes.filter((c) => c.name !== "DRAG_CUBE" || c.vals.every(([k, v]) => k !== "cube" || (v.split(",").length === 25 && v.split(",").slice(1).every((x) => Number.isFinite(parseFloat(x))))));
+    if (part.nodes.some((c) => c.name === "DRAG_CUBE")) return false;
+    const scale = number(MM.value(part, "rescaleFactor"), 1.25), list = (c, key, other) => { const v = (MM.value(c, key) || "").split(",").map(parseFloat); return v.length >= 3 && v.every(Number.isFinite) ? v.slice(0, 3) : other; };
+    const pieces = [];
+    for (const c of part.nodes.filter((c) => c.name === "MODEL")) {
+      const model = modelOf((MM.value(c, "model") || "").replace(/\\/g, "/"));
+      if (!model) return false;
+      pieces.push({ model, place: placed(turnOf(list(c, "rotation", [0, 0, 0])), list(c, "position", [0, 0, 0]).map((x) => x * scale), list(c, "scale", [1, 1, 1]).map((x) => x * scale)) });
+    }
+    if (!pieces.length && part.ownModel) { const model = modelOf(part.ownModel), s = scale * number(MM.value(part, "scale"), 1); if (model) pieces.push({ model, place: placed([0, 0, 0, 1], [0, 0, 0], [s, s, s]) }); }
+    const shape = pieces.length && measureDrag(pieces, hidden);
+    if (!shape) return false;
+    const n = (x) => String(+x.toPrecision(4)), cube = (name) => `${name}, ` + [...shape.sides.map((s) => [s.area, s.blunt, s.deep].map(n).join(",")), shape.middle.map(n).join(","), shape.size.map(n).join(",")].join(", ");
+    const packed = part.nodes.some((c) => isModule(c, "ModuleParachute"));
+    part.nodes.push({ name: "DRAG_CUBE", vals: packed ? [["cube", cube("PACKED")], ...chute.map((line) => ["cube", line])] : [["cube", cube("Default")]], nodes: [] });
+    return true;
+  }
 
   // ---------------------------------------------------------------------------
   // My mods: import the normal zip of a desktop KSP mod
@@ -700,6 +1149,9 @@
     await store("mods", "readwrite", (s) => s.delete(id));
     await store("zips", "readwrite", (s) => s.delete(id));
     rememberMods();
+    // A pack that only helped this mod goes with it.
+    const rest = await listMods(), spare = rest.find((x) => x.helper && !rest.some((y) => (y.needs || []).includes(x.id.slice(PACK.length))));
+    if (spare) await removeMod(spare.id);
   }
 
   // --- zip files, read piece by piece so a big mod does not fill the memory
@@ -728,7 +1180,8 @@
       return new Uint8Array(await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
     };
     // Paths inside GameData, or everything if the zip has no GameData folder.
-    const good = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes(".."));
+    // KSP itself never reads these folders. Mods keep optional patches and old parts in there.
+    const good = entries.filter((e) => !e.name.endsWith("/") && !e.name.split("/").includes("..") && !/(^|\/)(PluginData|zDeprecated|__MACOSX)\//i.test(e.name));
     const inside = (e) => /^(?:[^/]+\/)?GameData\/(.+)$/i.exec(e.name);
     const list = good.some(inside) ? good.map((e) => ({ e, m: inside(e) })).filter((x) => x.m).map((x) => ({ ...x.e, path: x.m[1] }))
       : good.filter((e) => e.name.includes("/")).map((e) => ({ ...e, path: e.name }));
@@ -743,8 +1196,7 @@
     const known = [];
     for (const c of node.nodes) {
       const name = /^[%&]?MODULE$/.test(c.name) ? MM.value(c, "name") : null;
-      if (!name || KNOWN_MODULES.has(name)) { known.push(c); continue; }
-      if (name === "ModuleRestockLaunchClamp") { c.vals.find((v) => v[0] === "name")[1] = "LaunchClamp"; known.push(c); continue; }
+      if (!name || KNOWN_MODULES.has(name) || REPLACED.has(name)) { known.push(c); continue; }
       const look = c.nodes.filter((n) => n.name === "LOOKATCONSTRAINT");
       if (name === "ModuleRestockConstraints" && look.length) {
         known.push({ name: "MODULE", vals: [["name", "FXModuleLookAtConstraint"]], nodes: look.map((n) => ({ ...n, name: "CONSTRAINTLOOKFX" })) });
@@ -778,7 +1230,8 @@
   }
 
   // --- import
-  async function importZip(file) {
+  // entry: what the catalog says about one of its own packs
+  async function importZip(file, entry) {
     const zip = await openZip(file), count = {};
     if (fireflyFiles(zip).some(Boolean)) {
       const mod = { id: "firefly", name: "Firefly", on: true, shrink: 1, groups: {}, size: file.size, parts: 0, patches: 0, pictures: true, missing: [] };
@@ -799,11 +1252,15 @@
         if (needs === undefined) withoutPlugin(n, missing, hidden);
       }
     }
-    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+    const name = Object.keys(count).sort((a, b) => count[b] - count[a])[0] || (entry && entry.name);
     if (!name) throw new Error(zip.all.some((f) => /\.dll$/i.test(f.name) && !/ModuleManager/i.test(f.name)) ? "this mod is only plugin code, and plugins can't run in this port." : "there are no parts or patches in this zip.");
     const mod = { id: name.toLowerCase(), name, on: true, shrink: 1, groups, size: file.size, parts, patches, missing: [...missing].sort() };
+    if (entry) Object.assign(mod, { id: PACK + entry.id, name: entry.name, parts: entry.parts, shrink: 0, memory: entry.memory, provides: entry.provides, needs: entry.needs, helper: !!entry.helper });
     await store("zips", "readwrite", (s) => s.put(file, mod.id));
     await saveMod(mod);
+    // A fresh copy gets another chance with parts that stopped the loading before.
+    const again = skipped(), still = again.filter((url) => !(url.split("/")[0] in count));
+    if (still.length < again.length) localStorage.setItem(SKIP, JSON.stringify(still));
     return mod;
   }
 
@@ -837,6 +1294,23 @@
     }
   }
 
+  // Some models ask for a shader from a plugin. The game can't load those, so
+  // they get the closest one of its own.
+  const OWN_SHADER = /^(KSP|Legacy Shaders|Mobile|Unlit|Particles|Standard)\b/;
+  function stockShaders(bytes) {
+    let model;
+    try { model = readModel(bytes); } catch (_) { return bytes; }
+    const wrong = model.materials.filter((m) => m.shader && !OWN_SHADER.test(m.shader)).sort((a, b) => b.shaderAt - a.shaderAt);
+    for (const m of wrong) {
+      const name = new TextEncoder().encode(m.textures._BumpMap !== undefined ? "KSP/Bumped Specular" : "KSP/Diffuse");
+      const out = new Uint8Array(bytes.length - (m.shaderEnd - m.shaderAt) + name.length + 1);
+      out.set(bytes.subarray(0, m.shaderAt)); out[m.shaderAt] = name.length; out.set(name, m.shaderAt + 1);
+      out.set(bytes.subarray(m.shaderEnd), m.shaderAt + 1 + name.length);
+      bytes = out;
+    }
+    return bytes;
+  }
+
   // --- the game's files
   const contentOf = (node) => node.contents.slice(0, node.usedBytes);
   function setContent(node, bytes) { node.contents = bytes; node.usedBytes = bytes.length; }
@@ -857,8 +1331,19 @@
   // --- launch, part 1: unzip everything the mods' configs name
   const added = []; // emptied once the game has loaded them
   let prepared = null;
+  const PACK = "pack:";
+  function setStockOnly(on) {
+    try { localStorage.setItem("kspwebStockOnly", on ? "1" : "0"); } catch (_) { /* a private window forgets it */ }
+    const button = document.getElementById("tbStockOnly");
+    if (!button) return;
+    button.setAttribute("aria-pressed", String(on));
+    button.querySelector(".tool-label").textContent = on ? "Parts: stock only" : "Parts: stock + mods";
+  }
+  const stockOnly = () => { try { return localStorage.getItem("kspwebStockOnly") === "1"; } catch (_) { return false; } };
+  // Plugins that change other mods' parts. They can't run, so what they would take over has to stay.
+  const ABSENT = new Set(["waterfall", "stockwaterfalleffects", "waterfallrestock", "smokescreen", "realplume", "realplume-stock", "jsi", "realfuels", "ferramaerospaceresearch", "texturesunlimited", "000_texturesunlimited", "kiss", "kerbalism"]);
   async function prepareMods(progress) {
-    let mods = (await listMods()).filter((m) => m.on);
+    let mods = (await listMods()).filter((m) => m.on && (m.pictures || !stockOnly()));
     const firefly = mods.find((m) => m.pictures);
     if (firefly) try {
       Flames.sprites = await fireflyPictures(await openZip(await store("zips", "readonly", (s) => s.get(firefly.id))));
@@ -870,9 +1355,14 @@
     for (const m of mods) {
       m.zip = await openZip(await store("zips", "readonly", (s) => s.get(m.id)));
       for (const f of m.zip.files) if (f.path.includes("/")) present.add(f.path.split("/")[0].toLowerCase());
+      for (const name of m.provides || []) present.add(name.toLowerCase());
     }
+    for (const name of ABSENT) present.delete(name);
+    const taken = new Set(); // mods often bring along the same helper files
     for (const m of mods) for (const f of m.zip.files) {
       const path = f.path.toLowerCase();
+      if (taken.has(path)) continue;
+      taken.add(path);
       if (/\.(mu|dds|png|tga|jpe?g|mbm|truecolor)$/.test(path)) {
         lookup.set(path, { f, m });
         if (!byBare.has(bare(path))) byBare.set(bare(path), []);
@@ -881,7 +1371,7 @@
       if (/\.restockblacklist$/.test(path)) blacklist.push(...text(await m.zip.get(f)).split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
       if (!/\.cfg$/.test(path) || m.groups[groupOf(f.path)] === false) continue;
       const bytes = await m.zip.get(f);
-      configs.push({ path: f.path, bytes, nodes: MM.parse(text(bytes)).nodes });
+      configs.push({ path: f.path, bytes, nodes: MM.parse(text(bytes)).nodes, ready: m.id.startsWith(PACK) });
     }
 
     // Read them, several at a time. Models name the textures they use.
@@ -905,7 +1395,7 @@
     await load([...wanted].filter((p) => p.endsWith(".mu")));
     for (const list of uses.values()) for (const t of list) wanted.add(t);
     await load([...wanted].filter((p) => !p.endsWith(".mu")));
-    return { names: mods.map((m) => m.name), present, blacklist, configs, byBare, assets, uses };
+    return { names: mods.map((m) => m.name), folders: new Set([...taken].map((p) => p.split("/")[0])), present, blacklist, configs, byBare, assets, uses };
   }
 
   // The models and textures that these configs ask for. The rest stays in the zip.
@@ -920,7 +1410,10 @@
       for (const n of f.nodes) for (const v of values(n)) for (const one of v.split(",")) { const s = one.trim().replace(/\\/g, "/").toLowerCase(); want(s); want(bare(s)); }
       // Without a MODEL node, a part or prop uses the model next to its config.
       if (f.mod && f.nodes.some((n) => /^(PART|PROP|INTERNAL)\b/.test(n.name) && !n.nodes.some((c) => c.name === "MODEL"))) {
-        for (const path of models.get(folder(f.path.replace(GAMEDATA, "")).toLowerCase()) || []) wanted.add(path);
+        const here = folder(f.path.replace(GAMEDATA, "")).toLowerCase();
+        for (const path of models.get(here) || []) wanted.add(path);
+        // The oldest parts keep their picture in a folder named "textures".
+        for (const n of f.nodes) for (const [k, v] of n.vals) if (k === "texture") want(here + "textures/" + bare(v.trim().toLowerCase()));
       }
     }
     return wanted;
@@ -928,7 +1421,7 @@
 
   // --- launch, part 2: patch the game's configs and add the files. The game is
   // waiting inside this call, so nothing in here may be asynchronous.
-  function applyMods({ names, present, blacklist, configs, byBare, assets, uses }) {
+  function applyMods({ names, folders, present, blacklist, configs, byBare, assets, uses }) {
     const missing = new Set(), hidden = new Set(), patches = [], files = [], raw = [];
     for (const f of Object.keys(findFile(GAMEDATA).contents)) present.add(f.toLowerCase());
 
@@ -940,36 +1433,77 @@
     }
 
     // The mods' configs.
-    for (const { path, bytes, nodes } of configs) {
+    const skip = new Set(skipped());
+    for (const { path, bytes, nodes, ready } of configs) {
       const normal = nodes.filter((n) => !MM.isPatch(n));
+      if (ready) for (const n of nodes) n.ready = true;
       patches.push(...nodes.filter(MM.isPatch));
       if (!normal.length) continue;
       if (/\/Localization\//i.test(path)) raw.push([path, bytes]);
-      else files.push({ path: GAMEDATA + path, mod: true, nodes: normal.map((n) => MM.plain(n, present)).filter(Boolean) });
+      else files.push({ path: GAMEDATA + path, mod: true, nodes: normal.map((n) => MM.plain(n, present)).filter((n) => n && !skip.has(urlOf(GAMEDATA + path, n))) });
     }
 
-    const { changed, applied } = MM.run(files, patches, present, (part, patch) => patch.nodes.some(NEEDS_PLUGIN));
+    // Mods from the list leave the stock parts alone: half of their changes would
+    // need their plugin, and craft should fly the same with and without them.
+    const stock = new Set(files.filter((f) => !f.mod).flatMap((f) => f.nodes.filter((n) => n.name === "PART")));
+    const { changed, applied } = MM.run(files, patches, present, (part, patch) => patch.nodes.some(NEEDS_PLUGIN) || (patch.ready && stock.has(part) && !/^[+$]/.test(patch.name)));
     const print = (n) => MM.print({ vals: [], nodes: [n] });
-    const absent = new Set(); let parts = 0, own = 0;
+    const world = worldOf(files, configs, assets);
+    const absent = new Set(), unknown = new Set(), urls = new Set(); let parts = 0, own = 0, dragged = 0, twice = 0, broken = 0, secrets = 0;
+    const partName = (n) => (MM.value(n, "name") || "").replace(/_/g, "."), used = new Set();
+    for (const f of files) if (!f.mod) for (const n of f.nodes) if (n.name === "PART" && !n.fresh) used.add(partName(n));
     for (const f of files) {
       if (!f.mod && !changed.has(f)) continue;
       f.nodes = f.nodes.filter((n) => {
-        if (n.name !== "PART" || !(f.mod || n.patched)) return true;
+        const isNew = f.mod || n.fresh; // a new part, maybe a copy of a stock one
+        if (n.name !== "PART" || !(isNew || n.patched)) return true;
+        const unseen = useStandIns(n, world);
         withoutPlugin(n, missing, hidden);
         // Some packs build on the models of another mod, like ReStock+ on ReStock.
-        const from = n.nodes.filter((c) => c.name === "MODEL").map((c) => (MM.value(c, "model") || "").split("/")[0]).find((m) => m && !present.has(m.toLowerCase()));
-        if (f.mod && from) { absent.add(from); return false; }
-        if (!f.mod && print(n) === f.before.get(n)) return true; // the patch only added plugin features
+        // Small extras that are not there, like another mod's lamps, are left off.
+        if (isNew) {
+          let main = true, from = "";
+          n.nodes = n.nodes.filter((c) => {
+            if (c.name !== "MODEL") return true;
+            const v = c.vals.find(([k]) => k === "model"), url = v && world.exactly(v[1].trim().replace(/\\/g, "/"));
+            if (url) v[1] = url; // the game minds big and small letters
+            else if (main) from = (v ? v[1] : "").split("/")[0] || "?";
+            main = false;
+            return !!url;
+          });
+          if (from) { if (present.has(from.toLowerCase())) broken++; else absent.add(from); return false; }
+        }
+        // Old parts name no model and use the one next to them.
+        if (f.mod && !n.fresh && !n.nodes.some((c) => c.name === "MODEL") && !world.modelIn(folder(f.path).slice(GAMEDATA.length))) { broken++; return false; }
+        const fuel = isNew && unknownFuel(n, world);
+        if (fuel) { unknown.add(fuel); return false; }
+        // Two parts with one name mix up every saved craft. The first one stays.
+        if (isNew) { if (used.has(partName(n))) { twice++; return false; } used.add(partName(n)); }
+        if (!isNew && print(n) === f.before.get(n)) return true; // the patch only added plugin features
         f.write = true;
         parts++;
-        if (f.mod) own++;
+        if (isNew) { own++; urls.add(urlOf(f.path, n)); }
+        // A few mods forgot some English names. "TG_crew" still beats "#LOC_TG_crew_title".
+        if (isNew) for (const v of n.vals) if (/^(title|description|manufacturer)$/.test(v[0]) && /^#(?!autoLOC_\d)\S+$/.test(v[1].trim()) && !world.words.has(v[1].trim()))
+          v[1] = v[0] === "title" ? (MM.value(n, "name") || "").replace(/[_.\-]+/g, " ").trim() : "";
+        if (isNew) try {
+          if (!n.nodes.some((c) => c.name === "MODEL")) n.ownModel = world.modelIn(folder(f.path).slice(GAMEDATA.length));
+          if (addDrag(n, unseen, world.modelOf, world.chute)) dragged++;
+        } catch (error) { log("mods: no drag shape for", MM.value(n, "name") + ":", error.message); }
         // BDArmory's plugin gives its parts a tab of their own. Without it they
         // would be in no tab. Parts that name no tab are hidden on purpose.
         const tab = n.vals.find(([k]) => k === "category");
         if (tab && /^none$/i.test(tab[1]) && MM.value(n, "bdacategory")) tab[1] = "Payload";
+        if (isNew) {
+          // The Community Category Kit does the same for greenhouses and others.
+          const tags = MM.value(n, "tags") || "", secret = (v) => /^(none|-1)$/i.test(v.trim());
+          if (tab && secret(tab[1]) && /\bcck-/i.test(world.words.get(tags.trim()) || tags) && !/^true$/i.test(MM.value(n, "TechHidden") || "")) tab[1] = "Utility";
+          readable(n, tab);
+          if (!tab || secret(tab[1])) secrets++;
+        }
         return true;
       });
-      if (f.mod || f.nodes.some((n) => n.patched && n.name !== "PART")) f.write = true;
+      if (f.mod || f.nodes.some((n) => (n.patched || n.fresh) && n.name !== "PART")) f.write = true;
     }
     const out = files.filter((f) => f.write);
 
@@ -979,7 +1513,7 @@
     for (const path of wanted) {
       const asset = assets.get(path);
       if (!asset) { log("mods: not unzipped:", path); continue; }
-      if (path.endsWith(".mu")) hideInModel(asset.bytes, hidden);
+      if (path.endsWith(".mu")) { hideInModel(asset.bytes, hidden); asset.bytes = stockShaders(asset.bytes); }
       raw.push([asset.path, asset.bytes, true]);
       count++; size += asset.bytes.length;
     }
@@ -990,7 +1524,40 @@
       if (f.node) setContent(f.node, bytes); else addFile(f.path, bytes);
     }
     for (const [path, bytes, asset] of raw) { addFile(GAMEDATA + path, bytes); if (asset) added.push(GAMEDATA + path); }
-    return { names, parts, own, applied, files: count, size, freed, missing: [...missing], absent: [...absent] };
+    if (secrets) log("mods:", secrets, "parts are in no tab, like their mods want it");
+    if (broken) log("mods:", broken, "parts left out, because their model is missing");
+    if (absent.size) log("mods: parts left out, because they are built on", [...absent].join(", "));
+    if (twice) log("mods:", twice, "parts left out, because another part has the same name");
+    if (unknown.size) log("mods: parts left out, because nothing defines their fuel:", [...unknown].join(", "));
+    return { names, folders, urls, parts, own, dragged, applied, files: count, size, freed, missing: [...missing], absent: [...absent] };
+  }
+
+  // What the stand-ins need to know: fuels, tank types, English names and models.
+  function worldOf(files, configs, assets) {
+    const fuels = new Map(), tanks = new Map(), words = new Map(), models = new Map(), chute = [];
+    for (const f of files) for (const n of f.nodes) {
+      if (n.name === "RESOURCE_DEFINITION") fuels.set(MM.value(n, "name"), number(MM.value(n, "unitCost")));
+      if (n.name === "B9_TANK_TYPE") tanks.set(MM.value(n, "name"), n);
+    }
+    for (const { nodes } of configs) for (const n of nodes) if (n.name === "Localization") for (const c of n.nodes) if (c.name === "en-us") for (const [k, v] of c.vals) words.set(k, v);
+    const modelOf = (path) => {
+      const id = path.toLowerCase();
+      if (!models.has(id)) {
+        const mod = assets.get(id + ".mu"), stock = !mod && findFile(GAMEDATA + path + ".mu");
+        let model = null;
+        try { if (mod || stock) model = readModel(mod ? mod.bytes : contentOf(stock)); } catch (error) { log("mods: can't read", path + ":", error.message); }
+        models.set(id, model);
+      }
+      return models.get(id);
+    };
+    const modelIn = (dir) => { const at = dir.toLowerCase(); for (const path of assets.keys()) if (path.endsWith(".mu") && folder(path) === at) return path.slice(0, -3); return ""; };
+    // Parachutes open up, which a model can't show. Use the shape of the game's own.
+    const file = findFile("/ksp/userdata/PartDatabase.cfg"), block = file && text(contentOf(file)).split(/^PART\s*$/m).find((b) => b.includes("parachuteMk16/"));
+    for (const m of (block || "").matchAll(/cube\s*=\s*((?:SEMI)?DEPLOYED,.+)/g)) chute.push(m[1].trim());
+    const exact = new Map(), remember = (path) => exact.set(path.slice(0, -3).toLowerCase(), path.slice(0, -3));
+    for (const f of filesIn(GAMEDATA)) if (/\.mu$/i.test(f.path)) remember(f.path.slice(GAMEDATA.length));
+    for (const [id, { path }] of assets) if (id.endsWith(".mu")) remember(path);
+    return { fuels, tanks, words, modelOf, modelIn, chute, exactly: (url) => exact.get(url.toLowerCase()) };
   }
 
   // Stock models that a mod replaces only cost memory. Drop one if the mod lists
@@ -1019,6 +1586,7 @@
     return freed;
   }
 
+  const several = (names) => (names.length > 3 ? names.length + " mods" : names.join(" and "));
   function forgetAdded() {
     for (const path of added) { const node = findFile(path); if (node) setContent(node, new Uint8Array(0)); }
     added.length = 0;
@@ -1045,26 +1613,78 @@
     const mods = prepared; prepared = null;
     try {
       const result = expected = applyMods(mods);
-      log("mods:", result.names.join(", ") + ":", result.applied, "patches,", result.parts, "parts,", result.files, "files,", Math.round(result.size / 1e6), "MB, stock files dropped:", Math.round(result.freed / 1e6), "MB");
+      watchLoading();
+      log("mods:", (result.names.length > 6 ? result.names.length + " mods" : result.names.join(", ")) + ":", result.applied, "patches,", result.own, "new parts,", result.parts - result.own, "changed parts,", result.dragged, "drag shapes,", result.files, "files,", Math.round(result.size / 1e6), "MB, stock files dropped:", Math.round(result.freed / 1e6), "MB");
       if (result.missing.length) log("mods: plugin features left out:", result.missing.join(", "));
-      note("Loading " + result.names.join(" and ") + "...", 6);
+      note("Loading " + several(result.names) + "...", 6);
     } catch (error) { modsFailed(error); }
   }
 
+  // One broken part can stop the whole game from loading. Remember its name when
+  // that happens, and leave it out the next time.
+  const SKIP = "kspwebSkipParts";
+  const skipped = () => { try { return JSON.parse(localStorage.getItem(SKIP)) || []; } catch (e) { return []; } };
+  // The game skips a part when it does not know its tab or its kind.
+  const TABS = ["none", "Propulsion", "Control", "Structural", "Aero", "Utility", "Science", "Pods", "FuelTank", "Engine", "Communication", "Electrical", "Ground", "Thermal", "Payload", "Coupling", "Cargo", "Robotics"];
+  function readable(n, tab) {
+    if (tab && !/^-?\d+$/.test(tab[1].trim())) tab[1] = TABS.find((t) => t.toLowerCase() === tab[1].trim().toLowerCase()) || (/deprecated|hidden/i.test(tab[1]) ? "none" : "Utility");
+    // So does one with "2010.9" or "10,000" where a plain number has to be.
+    n.vals = n.vals.filter((v) => {
+      const whole = /^(entryCost|subcategory|CrewCapacity|stageOffset|childStageOffset)$/.test(v[0]);
+      if (!whole && !/^(cost|mass|rescaleFactor|maxTemp|skinMaxTemp|crashTolerance|breakingForce|breakingTorque|maximum_drag|minimum_drag|angularDrag)$/.test(v[0])) return true;
+      if ((whole ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i).test(v[1].trim())) return true;
+      const x = parseFloat(v[1].replace(/(\d),(?=\d{3}\b)/g, "$1"));
+      v[1] = String(whole ? Math.round(x) : x);
+      return Number.isFinite(x);
+    });
+    const kind = n.vals.find(([k]) => k === "module");
+    if (!kind || /^(Part|CompoundPart)$/.test(kind[1].trim())) return;
+    const lift = MM.value(n, "deflectionLiftCoeff");
+    if (kind[1].trim() === "Winglet" && lift) n.nodes.push({ name: "MODULE", vals: [["name", "ModuleLiftingSurface"], ["deflectionLiftCoeff", lift], ["dragAtMaxAoA", "0.5"], ["dragAtMinAoA", "0.0"]], nodes: [] });
+    kind[1] = "Part";
+  }
+  const urlOf = (path, n) => path.slice(GAMEDATA.length).replace(/\.cfg$/i, "") + "/" + (MM.value(n, "name") || "");
+  let compiling = "", stuckTimer = 0, originalError = null;
+  function watchLoading() {
+    if (originalError) return;
+    originalError = console.error;
+    console.error = function (...args) {
+      originalError.apply(console, args);
+      if (/^PartCompiler: Cannot compile part/.test(String(args[0])) && expected && expected.urls.has(compiling)) { loaded.parts--; loaded.failed.push(compiling.split("/").pop()); }
+      if (!compiling || !/Exception|RuntimeError/.test(String(args[0]))) return;
+      const at = compiling;
+      clearTimeout(stuckTimer);
+      stuckTimer = setTimeout(() => { if (compiling === at) stuckOn(at); }, 15000);
+    };
+  }
+  function stopWatching() {
+    clearTimeout(stuckTimer);
+    if (originalError) console.error = originalError;
+    originalError = null; compiling = "";
+  }
+  function stuckOn(url) {
+    const list = skipped(), name = url.split("/").pop(), fixable = !url.startsWith("Squad") && !list.includes(url);
+    if (fixable) localStorage.setItem(SKIP, JSON.stringify([...list, url]));
+    log("mods: loading stopped at", url);
+    note(fixable ? "The part " + name + " stopped the game from loading. Reload the page and press Play. It will be left out." : "A mod stopped the game from loading. Reload the page and turn on “Stock parts only”, or remove the newest mod.", 0);
+  }
+
   // The game names every model and part it loads.
-  const loaded = { models: 0, parts: 0 };
+  const loaded = { models: 0, parts: 0, failed: [] };
   function countLoaded(line) {
     if (!expected) return;
-    const m = /^(Load\(Model\):|PartLoader: Compiling Part) '?([^\/']+)\//.exec(line);
-    if (!m || !expected.names.some((n) => n.toLowerCase() === m[2].toLowerCase())) return;
-    if (m[1].startsWith("Load")) loaded.models++; else loaded.parts++;
+    const now = /^PartLoader: Compiling (?:Part|Internal Prop|Internal Space) '(.+)'/.exec(line), model = /^Load\(Model\): '?([^\/']+)\//.exec(line);
+    if (now) { compiling = now[1]; if (expected.urls.has(compiling)) loaded.parts++; }
+    else if (model && expected.folders.has(model[1].toLowerCase())) loaded.models++;
   }
   function reportLoaded() {
+    stopWatching();
     if (!expected) return;
     const { names, parts, own, absent } = expected;
     log("mods: the game loaded", loaded.models, "models and", loaded.parts, "of", own, "new parts");
-    if (!loaded.models) note("The game did not load " + names.join(" and ") + ".", 15);
-    else note(absent.length ? "Some parts were left out. They also need " + absent.join(" and ") + "." : names.join(" and ") + " added: " + parts + " parts.", absent.length ? 12 : 6);
+    if (loaded.failed.length) log("mods: the game skipped", loaded.failed.join(", "));
+    if (!loaded.models) note("The game did not load " + several(names) + ".", 15);
+    else note(absent.length ? "Some parts were left out. They also need " + absent.join(" and ") + "." : several(names) + " added: " + parts + " parts.", absent.length ? 12 : 6);
     expected = null;
   }
 
@@ -1076,21 +1696,61 @@
   }
   const megabytes = (n) => Math.max(1, Math.round(n / 1e6)) + " MB";
 
-  async function showMods(message = "") {
-    const old = document.getElementById("kspwebMods");
-    const mods = await listMods().catch(() => null);
-    const change = (mod, key, value) => { mod[key] = value; return saveMod(mod); };
+  // What is switched on needs about this much memory in the game.
+  const memoryOf = (mod) => mod.memory || Math.round(mod.size * 1.6 / (mod.shrink ? 2 * mod.shrink : 1));
+  const ROOM = 0.9e9; // with 1.2 GB, 2100 parts, the main menu had 0.2 of the 4 GB left
+  let modsTab = "installed";
+
+  async function showMods(message = "", tab = modsTab) {
+    modsTab = tab;
+    const old = document.getElementById("kspwebMods"), mods = await listMods().catch(() => null);
     const status = el("p", { id: "kspwebModsStatus", textContent: message });
     status.setAttribute("role", "status");
-    const rows = (mods || []).map((mod) => {
+    const close = () => win.remove();
+    const tabs = el("div", { className: "kw-tabs" }, ...[["installed", "Installed (" + (mods || []).length + ")"], ["catalog", "Get part mods"]].map(([id, label]) => {
+      const b = el("button", { textContent: label, onclick: () => showMods("", id) });
+      b.setAttribute("aria-pressed", String(id === tab));
+      return b;
+    }));
+    const stock = el("input", { type: "checkbox", checked: stockOnly(), onchange: () => { setStockOnly(stock.checked); meter(); } });
+    const room = el("p", { className: "kw-small", id: "kspwebModsRoom" });
+    async function meter() {
+      const on = (await listMods().catch(() => [])).filter((m) => m.on && !m.pictures), size = on.reduce((n, m) => n + memoryOf(m), 0), count = on.filter((m) => !m.helper).length;
+      room.textContent = stockOnly() ? "Stock parts only: the game starts without your part mods." : !count ? "No part mods are switched on." : count + (count === 1 ? " mod" : " mods") + " switched on, " + on.reduce((n, m) => n + m.parts, 0).toLocaleString("en") + " parts, about " + megabytes(size) + " of memory." + (size > ROOM ? " That is a lot. If the game runs out of memory, switch some off." : "");
+      room.classList.toggle("kw-warn", size > ROOM && !stockOnly());
+    }
+    const body = el("div", { className: "kw-body" });
+    const win = el("div", { id: "kspwebMods", onclick: (e) => { if (e.target === win) close(); }, onkeydown: (e) => { if (e.key === "Escape") close(); } },
+      el("div", { className: "kw-box" + (tab === "catalog" ? " kw-wide" : "") },
+        el("h2", { textContent: "My mods" }), tabs,
+        el("label", { className: "kw-stock" }, stock, el("span", {}, el("strong", { textContent: "Stock parts only" }), " for the fastest loading. Your mods stay installed.")),
+        body, status, room,
+        el("div", { className: "kw-row kw-end" },
+          el("button", { textContent: "Import ZIP...", disabled: !mods, onclick: () => document.getElementById("zipPicker").click() }),
+          el("button", { textContent: "Done", onclick: close }))));
+    win.setAttribute("role", "dialog");
+    win.setAttribute("aria-label", "My mods");
+    if (!mods) body.append(el("p", { textContent: "This browser is blocking storage, so mods can't be saved here." }));
+    else if (tab === "catalog") showCatalog(body, status, meter, new Map(mods.map((m) => [m.id, m])));
+    else body.append(installedList(mods, meter));
+    meter();
+    if (old) old.remove();
+    document.body.append(win);
+    win.querySelector(tab === "catalog" ? ".kw-tabs [aria-pressed=true]" : ".kw-end button:last-child").focus();
+  }
+
+  function installedList(mods, changed) {
+    const change = async (mod, key, value) => { mod[key] = value; await saveMod(mod); changed(); };
+    if (!mods.length) return el("p", {}, "No mods yet. Open ", el("strong", { textContent: "Get part mods" }), " to add some with one click, or import the same zip you would download for desktop KSP. Mods that are mostly plugin code won't work.");
+    return el("ul", {}, ...mods.map((mod) => {
       const box = el("input", { type: "checkbox", checked: mod.on, onchange: () => change(mod, "on", box.checked) });
       const size = el("select", { onchange: () => change(mod, "shrink", +size.value) },
         ...[["Full textures (most memory)", 0], ["Half size textures", 1], ["Quarter size textures", 2]].map(([label, value]) => el("option", { value, textContent: label, selected: mod.shrink === value })));
       size.setAttribute("aria-label", "Texture size for " + mod.name);
-      const names = Object.keys(mod.groups).sort();
+      const names = Object.keys(mod.groups).sort(), fromCatalog = mod.id.startsWith(PACK);
       return el("li", {},
         el("div", { className: "kw-row" },
-          el("label", {}, box, el("strong", { textContent: mod.name })), mod.pictures ? el("span", { textContent: "Sparks and smoke for the flames" }) : size,
+          el("label", {}, box, el("strong", { textContent: mod.name })), mod.pictures ? el("span", { textContent: "Sparks and smoke for the flames" }) : fromCatalog ? el("span", { textContent: mod.parts ? mod.parts + " parts, " + megabytes(mod.memory) : "Used by other mods" }) : size,
           el("button", { textContent: "Remove", onclick: async () => { await removeMod(mod.id); showMods(mod.name + " was removed."); } })),
         names.length > 1 ? el("details", {}, el("summary", { textContent: "Choose part types" }),
           el("div", { className: "kw-groups" }, ...names.map((name) => {
@@ -1098,24 +1758,7 @@
             return el("label", {}, g, name.replace(/([a-z])([A-Z])/g, "$1 $2"));
           }))) : "",
         mod.missing.length ? el("details", {}, el("summary", { textContent: "Some features need plugin code and won't work (" + mod.missing.length + ")" }), el("p", { textContent: mod.missing.join(", ") })) : "");
-    });
-    const close = () => win.remove();
-    const win = el("div", { id: "kspwebMods", onclick: (e) => { if (e.target === win) close(); }, onkeydown: (e) => { if (e.key === "Escape") close(); } },
-      el("div", { className: "kw-box" },
-        el("h2", { textContent: "My mods" }),
-        !mods ? el("p", { textContent: "This browser is blocking storage, so mods can't be saved here." })
-          : rows.length ? el("ul", {}, ...rows)
-          : el("p", { textContent: "No mods yet. Import the same zip you would download for desktop KSP. Part packs work best. Mods that are mostly plugin code won't work." }),
-        status,
-        el("p", { className: "kw-small", textContent: "Changes count from the next time you press Play. Zips stay in this browser and are not uploaded." }),
-        el("div", { className: "kw-row kw-end" },
-          el("button", { textContent: "Import ZIP...", disabled: !mods, onclick: () => document.getElementById("zipPicker").click() }),
-          el("button", { textContent: "Done", onclick: close }))));
-    win.setAttribute("role", "dialog");
-    win.setAttribute("aria-label", "My mods");
-    if (old) old.remove();
-    document.body.append(win);
-    win.querySelector(".kw-end button:last-child").focus();
+    }));
   }
 
   // The launcher's own "Import ZIP" only pretends to import. Take over its file picker.
@@ -1142,19 +1785,265 @@
     const button = el("button", { className: "tool", id: "tbMyMods", title: "Import and choose your own mods", onclick: () => showMods() });
     button.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 8l9-5 9 5v9l-9 5-9-5z" fill="#e3b11c" stroke="#333"/><path d="M3 8l9 5 9-5M12 13v9" fill="none" stroke="#333"/></svg><span class="tool-label">My mods</span>';
     after.after(button);
+    const stock = el("button", { className: "tool", id: "tbStockOnly", title: "Start without part mods. Your mods stay installed.", onclick: () => { setStockOnly(!stockOnly()); if (document.getElementById("kspwebMods")) showMods(); } });
+    stock.innerHTML = '<svg viewBox="0 0 24 24"><path d="M13 2L5 13h6l-1 9 8-12h-6z" fill="#ffd257" stroke="#333"/></svg><span class="tool-label"></span>';
+    button.after(stock);
+    setStockOnly(stockOnly());
     document.head.append(el("style", { textContent: `
       #kspwebMods { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #222; }
-      #kspwebMods .kw-box { width: min(600px, 92vw); max-height: 86vh; overflow: auto; box-sizing: border-box; padding: 20px; background: #f0f0f0; border: 1px solid #888; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
+      #kspwebMods .kw-box { display: flex; flex-direction: column; width: min(640px, 92vw); max-height: 90vh; overflow: hidden; box-sizing: border-box; padding: 20px; background: #f0f0f0; border: 1px solid #888; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
       #kspwebMods h2 { margin: 0 0 12px; font-size: 20px; } #kspwebMods p { margin: 8px 0; font-size: 14px; } #kspwebMods .kw-small { font-size: 13px; color: #555; }
       #kspwebMods ul { list-style: none; margin: 0; padding: 0; } #kspwebMods li { padding: 12px; margin-bottom: 8px; background: #fff; border: 1px solid #ccc; border-radius: 4px; }
       #kspwebMods .kw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; } #kspwebMods .kw-row label { flex: 1 1 160px; }
       #kspwebMods .kw-end { justify-content: flex-end; margin-top: 14px; } #kspwebMods label { display: flex; align-items: center; gap: 7px; font-size: 14px; }
       #kspwebMods label:before, #kspwebMods label:after { content: none; } #kspwebMods input[type=checkbox] { position: static; opacity: 1; appearance: auto; width: 16px; height: 16px; margin: 0; }
       #kspwebMods summary { margin-top: 8px; cursor: pointer; font-size: 13px; } #kspwebMods .kw-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; padding: 8px 0 0; }
-      #kspwebMods button, #kspwebMods select { font-size: 14px; min-height: 30px; padding: 2px 12px; } #kspwebModsStatus:empty { display: none; } #kspwebModsStatus { font-weight: 600; }` }));
+      #kspwebMods button, #kspwebMods select { font-size: 14px; min-height: 30px; padding: 2px 12px; } #kspwebModsStatus:empty { display: none; } #kspwebModsStatus { font-weight: 600; }
+      #kspwebMods .kw-wide { width: min(1060px, 96vw); height: 90vh; } #kspwebMods .kw-body { flex: 1 1 auto; min-height: 80px; overflow: auto; margin-top: 10px; }
+      #kspwebMods .kw-tabs { display: flex; gap: 6px; border-bottom: 1px solid #aaa; margin-bottom: 10px; } #kspwebMods .kw-tabs button { border: 1px solid #aaa; border-bottom: 0; border-radius: 4px 4px 0 0; background: #ddd; color: #222; padding: 6px 14px; margin-bottom: -1px; cursor: pointer; }
+      #kspwebMods .kw-tabs [aria-pressed=true] { background: #f0f0f0; font-weight: 600; padding-bottom: 7px; } #kspwebMods .kw-stock { flex: none; } #kspwebMods .kw-warn { color: #9a3b00; font-weight: 600; }
+      #kspwebMods .kw-tools { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-bottom: 10px; background: #f0f0f0; } #kspwebMods .kw-tools input { flex: 1 1 200px; min-height: 32px; box-sizing: border-box; padding: 4px 10px; font-size: 14px; border: 1px solid #999; border-radius: 3px; background: #fff; color: #222; }
+      #kspwebMods .kw-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 10px; } #kspwebMods .kw-card { display: flex; flex-direction: column; background: #fff; border: 1px solid #ccc; border-radius: 4px; overflow: hidden; }
+      #kspwebMods .kw-card.kw-have { border-color: #3d8b3d; box-shadow: 0 0 0 1px #3d8b3d; } #kspwebMods .kw-card img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; background: #2b3038; }
+      #kspwebMods .kw-card div { display: flex; flex-direction: column; flex: 1; gap: 3px; padding: 9px 10px 10px; } #kspwebMods .kw-card strong { font-size: 15px; line-height: 1.25; } #kspwebMods .kw-card p { margin: 0; font-size: 13px; line-height: 1.35; } #kspwebMods .kw-card .kw-about { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin: 3px 0; }
+      #kspwebMods .kw-card button, #kspwebMods .kw-card .kw-open { margin-top: auto; align-self: flex-start; cursor: pointer; } #kspwebMods a { color: #0b4f8a; } #kspwebMods h3 { margin: 22px 0 4px; font-size: 16px; } #kspwebMods .kw-row { flex: none; } #kspwebMods :focus-visible { outline: 2px solid #0b62b0; outline-offset: 1px; }` }));
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", addModsButton);
   else addModsButton();
+
+  // The catalog's packs hold their models in a smaller form: positions as 16-bit
+  // steps, directions as bytes, triangles as differences. This turns one back into
+  // a normal .mu file.
+  function unpackModel(bytes) {
+    if (bytes.length < 8 || text(bytes.subarray(0, 4)) !== "KWM1") return bytes;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), pieces = []; let p = 8, size = 0;
+    while (p < bytes.length) {
+      const type = bytes[p], n = view.getUint32(p + 1, true); p += 5;
+      if (type === 0) { pieces.push(bytes.subarray(p, p + n)); p += n; size += n; continue; }
+      const k = bytes[p++];
+      if (type === 3) { // triangles: k bytes per number
+        const out = new Int32Array(n);
+        for (let i = 0, last = 0; i < n; i++) {
+          let z = bytes[p + i] | bytes[p + n + i] << 8;
+          if (k === 4) z |= bytes[p + 2 * n + i] << 16 | bytes[p + 3 * n + i] << 24;
+          out[i] = last = last + (z >>> 1 ^ -(z & 1)) | 0;
+        }
+        p += n * k; pieces.push(new Uint8Array(out.buffer)); size += n * 4;
+        continue;
+      }
+      const out = new Float32Array(n * k);
+      if (type === 1) {
+        const low = [], step = [];
+        for (let c = 0; c < k; c++) { low.push(view.getFloat32(p + c * 4, true)); step.push(view.getFloat32(p + (k + c) * 4, true)); }
+        p += k * 8;
+        for (let c = 0; c < k; c++, p += 2 * n) for (let i = 0, last = 0; i < n; i++) { last = last + (bytes[p + i] | bytes[p + n + i] << 8) & 65535; out[i * k + c] = low[c] + last * step[c]; }
+      } else if (type === 2) {
+        for (let c = 0; c < k; c++, p += n) for (let i = 0, last = 0; i < n; i++) { last = last + bytes[p + i] & 255; out[i * k + c] = (last << 24 >> 24) / 127; }
+      } else throw new Error("this pack needs a newer version of the fixes.");
+      pieces.push(new Uint8Array(out.buffer)); size += n * k * 4;
+    }
+    const whole = new Uint8Array(size); let at = 0;
+    for (const piece of pieces) { whole.set(piece, at); at += piece.length; }
+    return whole;
+  }
+
+  // Pictures come as WebP, which is small to download. The graphics card wants DXT
+  // blocks: 4x4 pixels as two colors and a pattern. rgba: one picture, size: w x h.
+  function dxtBlocks(rgba, w, h, alpha, out, at) {
+    const px = new Uint8Array(64);
+    for (let by = 0; by < h; by += 4) for (let bx = 0; bx < w; bx += 4) {
+      let r0 = 255, g0 = 255, b0 = 255, a0 = 255, r1 = 0, g1 = 0, b1 = 0, a1 = 0, rs = 0, gs = 0, bs = 0;
+      for (let i = 0; i < 16; i++) {
+        const x = Math.min(w - 1, bx + (i & 3)), y = Math.min(h - 1, by + (i >> 2)), s = (y * w + x) * 4, d = i * 4;
+        const r = px[d] = rgba[s], g = px[d + 1] = rgba[s + 1], b = px[d + 2] = rgba[s + 2], a = px[d + 3] = rgba[s + 3];
+        rs += r; gs += g; bs += b;
+        if (r < r0) r0 = r; if (r > r1) r1 = r; if (g < g0) g0 = g; if (g > g1) g1 = g; if (b < b0) b0 = b; if (b > b1) b1 = b; if (a < a0) a0 = a; if (a > a1) a1 = a;
+      }
+      if (alpha) {
+        out[at] = a1; out[at + 1] = a0;
+        let bits = 0, have = 0, p = at + 2; const wide = a1 - a0 || 1;
+        for (let i = 0; i < 16; i++) {
+          const step = a1 === a0 ? 0 : Math.round((a1 - px[i * 4 + 3]) * 7 / wide); // 0 is the highest, 7 the lowest
+          bits |= (step === 0 ? 0 : step === 7 ? 1 : step + 1) << have; have += 3;
+          while (have >= 8) { out[p++] = bits & 255; bits >>>= 8; have -= 8; }
+        }
+        at += 8;
+      }
+      // The two colors: corners of the box around all pixels, on the diagonal that fits.
+      let rg = 0, bg = 0;
+      for (let d = 0; d < 64; d += 4) { const g = px[d + 1] * 16 - gs; rg += (px[d] * 16 - rs) * g; bg += (px[d + 2] * 16 - bs) * g; }
+      const ir = (r1 - r0) >> 4, ig = (g1 - g0) >> 4, ib = (b1 - b0) >> 4;
+      r1 -= ir; r0 += ir; g1 -= ig; g0 += ig; b1 -= ib; b0 += ib;
+      if (rg < 0) { const t = r0; r0 = r1; r1 = t; }
+      if (bg < 0) { const t = b0; b0 = b1; b1 = t; }
+      let c1 = Math.round(r1 * 31 / 255) << 11 | Math.round(g1 * 63 / 255) << 5 | Math.round(b1 * 31 / 255), c0 = Math.round(r0 * 31 / 255) << 11 | Math.round(g0 * 63 / 255) << 5 | Math.round(b0 * 31 / 255), pattern = 0;
+      if (c1 < c0) { const t = c0; c0 = c1; c1 = t; }
+      if (c1 !== c0) {
+        const R = (c1 >> 11) * 255 / 31, G = (c1 >> 5 & 63) * 255 / 63, B = (c1 & 31) * 255 / 31, dr = (c0 >> 11) * 255 / 31 - R, dg = (c0 >> 5 & 63) * 255 / 63 - G, db = (c0 & 31) * 255 / 31 - B, scale = 3 / (dr * dr + dg * dg + db * db);
+        for (let i = 15; i >= 0; i--) {
+          const t = ((px[i * 4] - R) * dr + (px[i * 4 + 1] - G) * dg + (px[i * 4 + 2] - B) * db) * scale; // 0: first color, 3: second
+          pattern = pattern << 2 | (t < 0.5 ? 0 : t < 1.5 ? 2 : t < 2.5 ? 3 : 1);
+        }
+      }
+      out[at] = c1 & 255; out[at + 1] = c1 >> 8; out[at + 2] = c0 & 255; out[at + 3] = c0 >> 8;
+      out[at + 4] = pattern & 255; out[at + 5] = pattern >>> 8 & 255; out[at + 6] = pattern >>> 16 & 255; out[at + 7] = pattern >>> 24;
+      at += 8;
+    }
+    return at;
+  }
+  function makeDds(rgba, w, h, alpha, normal) {
+    const block = alpha ? 16 : 8, sizeOf = (a, b) => ((a + 3) >> 2) * ((b + 3) >> 2) * block; let levels = 1, size = 128 + sizeOf(w, h);
+    for (let a = w, b = h; a > 1 || b > 1;) { a = Math.max(1, a >> 1); b = Math.max(1, b >> 1); size += sizeOf(a, b); levels++; }
+    const out = new Uint8Array(size), head = new DataView(out.buffer);
+    [[0, 0x20534444], [4, 124], [8, 0xa1007], [12, h], [16, w], [20, sizeOf(w, h)], [28, levels], [76, 32], [80, normal ? 0x80000004 : 4], [84, alpha ? 0x35545844 : 0x31545844], [108, 0x401008]].forEach(([at, v]) => head.setUint32(at, v, true));
+    for (let level = 0, at = 128; level < levels; level++) {
+      at = dxtBlocks(rgba, w, h, alpha, out, at);
+      const a = Math.max(1, w >> 1), b = Math.max(1, h >> 1), half = new Uint8Array(a * b * 4), dx = w > 1 ? 4 : 0, dy = h > 1 ? w * 4 : 0;
+      for (let y = 0, d = 0; y < b; y++) for (let x = 0, s = y * (h > 1 ? 2 : 1) * w * 4; x < a; x++, s += w > 1 ? 8 : 4) for (let c = 0; c < 4; c++, d++) half[d] = (rgba[s + c] + rgba[s + dx + c] + rgba[s + dy + c] + rgba[s + dx + dy + c] + 2) >> 2;
+      rgba = half; w = a; h = b;
+    }
+    return out;
+  }
+  async function unpackPicture(bytes) {
+    if (bytes.length < 12 || text(bytes.subarray(0, 4)) !== "KWP1") return bytes;
+    const view = new DataView(bytes.buffer, bytes.byteOffset), w = view.getUint16(4, true), h = view.getUint16(6, true), kind = view.getUint16(8, true), tall = kind ? h * 2 : h;
+    const image = await createImageBitmap(new Blob([bytes.subarray(12)], { type: "image/webp" }), { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+    const pen = new OffscreenCanvas(w, tall).getContext("2d", { willReadFrequently: true });
+    pen.drawImage(image, 0, 0);
+    image.close();
+    // The lower half holds the alpha. A normal map only needs two numbers: x in alpha, y in the rest.
+    const all = pen.getImageData(0, 0, w, tall).data, rgba = all.subarray(0, w * h * 4);
+    if (kind) for (let i = 0, a = w * h * 4; i < rgba.length; i += 4) { rgba[i + 3] = all[a + i]; if (kind === 2) rgba[i] = rgba[i + 2] = rgba[i + 1]; }
+    return makeDds(rgba, w, h, kind > 0, kind === 2);
+  }
+
+  // A pack as it is downloaded -> a normal zip, so later starts have nothing left to convert.
+  async function unpackPack(blob, progress) {
+    const zip = await openZip(blob), pieces = [], list = []; let at = 0, done = 0;
+    for (const f of zip.files) {
+      let bytes = await zip.get(f);
+      bytes = /\.mu$/i.test(f.path) ? unpackModel(bytes) : /\.dds$/i.test(f.path) ? await unpackPicture(bytes) : bytes;
+      const name = new TextEncoder().encode("GameData/" + f.path), head = new DataView(new ArrayBuffer(30));
+      [[0, 0x04034b50], [18, bytes.length], [22, bytes.length]].forEach(([o, v]) => head.setUint32(o, v, true));
+      head.setUint16(4, 20, true); head.setUint16(6, 0x800, true); head.setUint16(26, name.length, true);
+      const entry = new DataView(new ArrayBuffer(46));
+      [[0, 0x02014b50], [20, bytes.length], [24, bytes.length], [42, at]].forEach(([o, v]) => entry.setUint32(o, v, true));
+      entry.setUint16(8, 0x800, true); entry.setUint16(28, name.length, true);
+      pieces.push(new Blob([head, name, bytes])); list.push(entry, name);
+      at += 30 + name.length + bytes.length;
+      if (++done % 8 === 0) { progress(Math.round(done / zip.files.length * 100)); await new Promise((next) => setTimeout(next)); }
+    }
+    const end = new DataView(new ArrayBuffer(22)), size = list.reduce((n, x) => n + x.byteLength, 0);
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, zip.files.length, true); end.setUint16(10, zip.files.length, true); end.setUint32(12, size, true); end.setUint32(16, at, true);
+    return new Blob([...pieces, ...list, end]);
+  }
+
+
+
+  // ---------------------------------------------------------------------------
+  // Part mods to add with one click
+  //
+  // The packs on this project's own page are smaller copies of mods whose license
+  // allows that. mods/catalog.json lists them, together with mods that may not be
+  // copied. Those only get a link.
+  // ---------------------------------------------------------------------------
+  const SHOP = "https://cadealishus.github.io/ksp-at-school/mods/";
+  const KINDS = { all: "All kinds", rockets: "Rockets and engines", planes: "Planes", crew: "Crew and pods", stations: "Stations and bases", rovers: "Rovers and wheels", science: "Science and probes", structure: "Structures and decoration" };
+  const ORDERS = { popular: ["Most popular", (a, b) => b.popular - a.popular], parts: ["Most parts", (a, b) => b.parts - a.parts], small: ["Smallest first", (a, b) => a.size - b.size], name: ["A to Z", (a, b) => a.name.localeCompare(b.name)] };
+  const shopView = { find: "", kind: "all", order: "popular", top: 0 };
+  let shop = null, queue = Promise.resolve();
+  const working = new Map(); // id -> what its button says
+  const loadShop = () => (shop ||= fetch(SHOP + "catalog.json", { cache: "no-cache" }).then((r) => { if (!r.ok) throw new Error("error " + r.status); return r.json(); }).catch((error) => { shop = null; throw error; }));
+
+  async function download(entry, progress) {
+    const response = await fetch(SHOP + entry.file);
+    if (!response.ok) throw new Error("error " + response.status);
+    const pieces = [], reader = response.body.getReader(); let have = 0;
+    for (let r; !(r = await reader.read()).done;) { pieces.push(r.value); have += r.value.length; progress(Math.min(99, Math.round(have / entry.size * 100))); }
+    return new Blob(pieces);
+  }
+  // One after another, so the browser only holds one pack at a time.
+  function addFromShop(entry, all, tell) {
+    const say = (words) => { working.set(entry.id, words); tell(entry.id); };
+    say("Waiting...");
+    return queue = queue.then(async () => {
+      try {
+        const have = new Set((await listMods()).map((m) => m.id));
+        for (const e of [...(entry.needs || []).map((id) => all.find((x) => x.id === id)), entry]) {
+          if (!e || have.has(PACK + e.id)) continue;
+          const blob = await download(e, (percent) => say("Downloading " + percent + "%"));
+          await importZip(await unpackPack(blob, (percent) => say("Unpacking " + percent + "%")), e);
+        }
+      } catch (error) { working.delete(entry.id); tell(entry.id, entry.name + " could not be added: " + error.message); return; }
+      working.delete(entry.id);
+      tell(entry.id, entry.name + " was added.");
+    });
+  }
+
+  async function showCatalog(body, status, changed, installed) {
+    body.append(el("p", { textContent: "Loading the list..." }));
+    let list;
+    try { list = await loadShop(); } catch (error) { body.replaceChildren(el("p", { textContent: "The list could not be loaded (" + error.message + "). Check your connection and open this tab again." })); return; }
+    const packs = list.mods.filter((m) => !m.helper), cards = new Map();
+    const count = el("span"), grid = el("div", { className: "kw-cards" }), links = el("div", { className: "kw-cards" });
+    const everything = el("button", {});
+    const find = el("input", { type: "search", placeholder: "Search " + packs.length + " mods", value: shopView.find, oninput: () => { shopView.find = find.value; show(); } });
+    find.setAttribute("aria-label", "Search mods");
+    const select = (key, options, label) => {
+      const s = el("select", { onchange: () => { shopView[key] = s.value; show(); } }, ...Object.entries(options).map(([value, x]) => el("option", { value, textContent: Array.isArray(x) ? x[0] : x, selected: shopView[key] === value })));
+      s.setAttribute("aria-label", label);
+      return s;
+    };
+    const tell = async (id, message) => { // also runs when this window was closed in between
+      if (message) { installed = new Map((await listMods()).map((m) => [m.id, m])); status.textContent = message; changed(); }
+      if (cards.has(id)) cards.get(id).update();
+      if (message) show();
+    };
+    function card(m) {
+      const have = () => installed.has(PACK + m.id);
+      const button = el("button", { onclick: async () => {
+        if (!have()) return addFromShop(m, list.mods, tell);
+        await removeMod(PACK + m.id);
+        tell(m.id, m.name + " was removed.");
+      } });
+      const box = el("article", { className: "kw-card" }, m.picture ? el("img", { src: SHOP + m.picture, loading: "lazy", alt: "", width: 480, height: 270 }) : "",
+        el("div", {}, el("strong", { textContent: m.name }), el("p", { className: "kw-small", textContent: "by " + m.author }), el("p", { className: "kw-about", textContent: m.about, title: m.about }),
+          el("p", { textContent: m.parts + (m.parts === 1 ? " part, " : " parts, ") + megabytes(m.size) + " download, " + megabytes(m.memory) + " in the game" }),
+          el("p", { className: "kw-small" }, el("a", { href: m.page, target: "_blank", rel: "noopener", textContent: "Mod page" }), " · License: " + m.license), button));
+      const update = () => {
+        const busy = working.get(m.id);
+        button.disabled = !!busy;
+        button.textContent = busy || (have() ? "Remove" : "Add");
+        button.setAttribute("aria-label", button.textContent + " " + m.name);
+        box.classList.toggle("kw-have", have());
+      };
+      update();
+      return { box, update };
+    }
+    function show() {
+      const words = shopView.find.toLowerCase().split(/\s+/).filter(Boolean), fits = (m) => words.every((w) => (m.name + " " + m.author + " " + m.about + " " + (m.id || "")).toLowerCase().includes(w));
+      const hits = packs.filter((m) => fits(m) && (shopView.kind === "all" || m.kinds.includes(shopView.kind))).sort(ORDERS[shopView.order][1]);
+      for (const m of hits) if (!cards.has(m.id)) cards.set(m.id, card(m));
+      grid.replaceChildren(...hits.map((m) => cards.get(m.id).box));
+      const fresh = hits.filter((m) => !installed.has(PACK + m.id) && !working.has(m.id)), on = [...installed.values()].filter((m) => m.on).reduce((n, m) => n + memoryOf(m), 0);
+      const size = fresh.reduce((n, m) => n + m.size, 0), fitsIn = on + fresh.reduce((n, m) => n + m.memory, 0) <= ROOM;
+      count.textContent = hits.length + (hits.length === 1 ? " mod" : " mods");
+      everything.hidden = fresh.length < 2;
+      everything.disabled = !fitsIn;
+      everything.textContent = fitsIn ? "Add all " + fresh.length + " (" + megabytes(size) + ")" : "Too many to add at once";
+      everything.onclick = () => { for (const m of fresh) addFromShop(m, list.mods, tell); show(); };
+      const out = shopView.kind === "all" ? list.links.filter(fits) : [];
+      links.replaceChildren(...out.map((m) => el("article", { className: "kw-card" }, el("div", {}, el("strong", { textContent: m.name }), el("p", { className: "kw-small", textContent: "by " + m.author }), el("p", { className: "kw-about", textContent: m.about, title: m.about }),
+        m.parts ? el("p", { className: "kw-small", textContent: m.parts + " parts" }) : "", el("a", { className: "kw-open", href: m.page, target: "_blank", rel: "noopener", textContent: "Open mod page" })))));
+      more.hidden = !out.length;
+      if (!hits.length && !out.length) grid.append(el("p", { textContent: "No mod fits that." }));
+    }
+    const more = el("section", {}, el("h3", { textContent: "From their own pages" }), el("p", { textContent: "These may not be copied here. Download the zip from the mod's page, then press Import ZIP." }), links);
+    body.replaceChildren(el("div", { className: "kw-tools" }, find, select("kind", KINDS, "Kind of mod"), select("order", ORDERS, "Order"), count, everything), grid, more);
+    body.onscroll = () => { shopView.top = body.scrollTop; };
+    show();
+    body.scrollTop = shopView.top;
+  }
 
   // ---------------------------------------------------------------------------
   // Talking to the game's own code
@@ -1168,7 +2057,7 @@
   // ---------------------------------------------------------------------------
   const Game = (() => {
     const u32 = (at) => gameModule.HEAPU32[at >>> 2], i32 = (at) => gameModule.HEAP32[at >>> 2];
-    const f32 = (at) => gameModule.HEAPF32[at >>> 2], f64 = (at) => gameModule.HEAPF64[at >>> 3], u8 = (at) => gameModule.HEAPU8[at];
+    const f32 = (at) => gameModule.HEAPF32[at >>> 2], f64 = (at) => gameModule.HEAPF64[at >>> 3], u8 = (at) => gameModule.HEAPU8[at >>> 0];
     const setU32 = (at, v) => { gameModule.HEAPU32[at >>> 2] = v; }, setF64 = (at, v) => { gameModule.HEAPF64[at >>> 3] = v; }, setF32 = (at, v) => { gameModule.HEAPF32[at >>> 2] = v; };
     const cstr = (at) => { const h = gameModule.HEAPU8, end = h.indexOf(0, at); return text(h.slice(at, Math.min(end, at + 200))); };
     // Places in the engine's own records (Il2CppClass, FieldInfo, MethodInfo).
@@ -2699,7 +3588,7 @@
     const places = new WeakMap(), details = new WeakMap(); // matrix slot -> its last value, program -> what it is
     function watch(context) {
       gl = context;
-      const { getUniformLocation, uniform4fv, drawElements, bindBuffer, vertexAttribPointer } = gl;
+      const { getUniformLocation, drawElements, bindBuffer, vertexAttribPointer } = gl;
       gl.bindBuffer = function (kind, buffer) {
         if (kind === gl.ARRAY_BUFFER) bound = buffer;
         return bindBuffer.call(gl, kind, buffer);
@@ -2714,8 +3603,10 @@
         return slot;
       };
       gl.uniform4fv = function (slot, data, from = 0, count = 0) {
+        if (from < 0) from += 2 ** 30; // the game's memory above 2 GB, see "Fix 10"
         const kept = slot && places.get(slot);
         if (kept) { const end = from + Math.min(16, count || data.length - from); for (let i = from, k = 0; i < end; i++, k++) kept[k] = data[i]; }
+        const { uniform4fv } = WebGL2RenderingContext.prototype;
         return count ? uniform4fv.call(gl, slot, data, from, count) : uniform4fv.call(gl, slot, data);
       };
       gl.drawElements = function (kind, count, type, from) {
@@ -2911,11 +3802,34 @@
     Space.on = GRAPHICS.menu === "on";
     Frame.add(Clouds, Space, Flames);
     Frame.start(gameContext);
+    attempt("menu button", menuButton);
     try {
-      if (localStorage.getItem("kspwebGraphicsHint") === "3") return;
-      localStorage.setItem("kspwebGraphicsHint", "3");
-      note("New: 3D clouds, re-entry flames and a main menu with real air and northern lights! Press Tab to turn them up or down.", 15);
+      if (localStorage.getItem("kspwebGraphicsHint") === "4") return;
+      localStorage.setItem("kspwebGraphicsHint", "4");
+      note("New: hundreds of part mods! You find them in the launcher, under “My mods”. Press Tab for graphics and the stock parts switch.", 15);
     } catch (_) { /* a private window can't remember it, so don't nag */ }
+  }
+
+  // A button in the corner of the main menu, for everyone who doesn't know Tab.
+  function menuButton() {
+    const button = el("button", { id: "kspwebMenuButton", hidden: true, textContent: "Graphics and mods (Tab)", onclick: () => { button.blur(); if (!graphicsWindow) toggleGraphics(); } });
+    button.style.cssText = "position:fixed;top:16px;right:16px;z-index:2999;min-height:38px;padding:6px 14px;border:1px solid #6c6c78;border-radius:4px;background:rgba(38,38,44,.9);color:#ececec;font:14px system-ui,sans-serif;cursor:pointer";
+    button.append(el("style", { textContent: "#kspwebMenuButton[hidden] { display: none } #kspwebMenuButton:hover { border-color: #ffb400 !important }" }));
+    for (const type of ["mousedown", "mouseup", "click", "keydown", "keyup"]) button.addEventListener(type, (e) => { if (e.key !== "Tab" && e.key !== "F7") e.stopPropagation(); });
+    document.body.append(button);
+    setInterval(() => {
+      let menu = false;
+      try { menu = Clouds.scene() === 2; } catch (_) { /* between two scenes */ }
+      button.hidden = !menu || !!graphicsWindow;
+    }, 500);
+  }
+
+  // Parts are loaded before the menu shows up, so this needs a fresh start.
+  function stockChoice() {
+    const before = stockOnly(), box = el("input", { type: "checkbox", checked: before, onchange: () => { setStockOnly(box.checked); again.hidden = !gameModule || box.checked === before; } });
+    const again = el("div", { hidden: true }, el("p", { className: "kw-small", textContent: "This counts from the next start. Save your flight first." }),
+      el("div", { className: "kw-buttons" }, el("button", { textContent: "Restart the game", onclick: () => location.reload() })));
+    return el("div", {}, el("label", { className: "kw-check" }, box, "Stock parts only (loads faster)"), again);
   }
 
   let graphicsWindow = null, openedWithTab = false;
@@ -2926,16 +3840,17 @@
       return select;
     };
     const speed = el("p", { className: "kw-status" });
-    const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics" }),
+    const win = el("div", { id: "kspwebGraphics" }, el("h2", { textContent: "Graphics and mods" }),
       el("label", {}, "3D clouds on Kerbin", choice("clouds", [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["ultra", "Ultra"]])),
       el("label", {}, "Re-entry effects (Firefly)", choice("flames", [["off", "Off"], ["low", "Low"], ["on", "High"]])),
       el("label", {}, "Scorch marks after re-entry", choice("scorch", [["on", "On"], ["off", "Off"]])),
       el("label", {}, "Main menu with air, aurora and glow", choice("menu", [["on", "On"], ["off", "Off"]])),
       gameModule ? speed : "",
+      stockChoice(),
       el("p", { className: "kw-small", textContent: gameModule ? "Pick the highest setting that still feels smooth. Changes work right away." : "In the game, press Tab to open this again." }),
       el("div", { className: "kw-buttons" }, el("button", { textContent: gameModule ? "Close (Tab)" : "Close", onclick: toggleGraphics })));
     win.setAttribute("role", "dialog");
-    win.setAttribute("aria-label", "Graphics");
+    win.setAttribute("aria-label", "Graphics and mods");
     dressWindow(win, "F7");
     document.body.append(win);
     graphicsWindow = win;

@@ -43,13 +43,36 @@ const MM = (() => {
     return op === "@" ? hit : !hit;
   });
   const needs = (rule, mods) => split(rule, ",&").every((g) => g.split("|").some((x) => { x = x.trim(); const no = /^!/.test(x); const on = mods.has(x.replace(/^!/, "").toLowerCase()); return no ? !on : on; }));
+  // "key:NEEDS[mod]" on a single value: the bare key, or null if it is not wanted.
+  const wantedKey = (key, mods) => { const m = /^(.*?):NEEDS\[([^\]]*)\](.*)$/i.exec(key); return !m ? key : needs(m[2], mods) ? m[1] + m[3] : null; };
+  // "#$../MODULE[x]/key$" in a value stands for another value. path: the nodes from the top down to this one.
+  const filled = (v, path) => (v[0] !== "#" || !v.includes("$") ? v : v.slice(1).replace(/\$([^$]+)\$/g, (whole, where) => {
+    let at = [...path];
+    const steps = split(where.trim(), "/"), last = steps.pop();
+    if (steps[0] === "") { at = at.slice(0, 1); steps.shift(); }
+    for (const s of steps) {
+      if (s === "..") { at.pop(); continue; }
+      if (s[0] === "@" || !at.length) return whole;
+      const h = head(s), hits = at[at.length - 1].nodes.filter((c) => c.name === h.type && (!h.sel || wild(h.sel, value(c, "name") || "")) && (h.tags.HAS === undefined || has(c, h.tags.HAS)));
+      const next = hits[+(h.index || 0)]; if (!next) return whole;
+      at.push(next);
+    }
+    const m = /^([^,[]+)(?:,(\d+))?(?:\[(\d+)(?:,(.))?\])?$/.exec(last.trim());
+    if (!m || !at.length) return whole;
+    const hit = at[at.length - 1].vals.filter((x) => x[0] === m[1].trim())[+(m[2] || 0)];
+    return !hit ? whole : m[3] === undefined ? hit[1] : (hit[1].split(m[4] || ",")[+m[3]] || "").trim();
+  }));
+  const fillAll = (n, path) => { const here = [...path, n]; for (const v of n.vals) v[1] = filled(v[1], here); for (const c of n.nodes) fillAll(c, here); return n; };
   const pick = (list, index) => (index === "*" ? list : list.slice(+(index || 0)).slice(0, 1));
   const clean = (n, mods) => {
     const h = head(n.name);
-    return { name: h.type || n.name, vals: n.vals.map(([k, v]) => [k.replace(/^[%&]/, ""), v]), nodes: n.nodes.filter((c) => { const t = head(c.name).tags.NEEDS; return t === undefined || needs(t, mods); }).filter((c) => !/^[!-]/.test(c.name)).map((c) => clean(c, mods)) };
+    return { name: h.type || n.name, vals: n.vals.map(([k, v]) => [wantedKey(k, mods), v]).filter(([k]) => k !== null).map(([k, v]) => [k.replace(/^[%&]/, ""), v]), nodes: n.nodes.filter((c) => { const t = head(c.name).tags.NEEDS; return t === undefined || needs(t, mods); }).filter((c) => !/^[!-]/.test(c.name)).map((c) => clean(c, mods)) };
   };
-  const apply = (target, patch, mods) => {
-    for (const [raw, v] of patch.vals) {
+  const apply = (target, patch, mods, above = []) => {
+    const here = [...above, target];
+    for (const [key0, v0] of patch.vals) {
+      const raw = wantedKey(key0, mods), v = filled(v0, here);
+      if (raw === null) continue;
       const m = /^([@!\-%&]?)([^,\s]+?)\s*(?:,\s*([\d*]+))?\s*([+\-*/^!]?)$/.exec(raw);
       if (!m) { target.vals.push([raw, v]); continue; }
       const [, op, key, index, math] = m, hits = pick(target.vals.filter((x) => wild(key, x[0])), index);
@@ -64,13 +87,13 @@ const MM = (() => {
     for (const p of patch.nodes) {
       const h = head(p.name);
       if (h.tags.NEEDS !== undefined && !needs(h.tags.NEEDS, mods)) continue;
-      if (!h.op) { target.nodes.push(clean(p, mods)); continue; }
+      if (!h.op) { const c = clean(p, mods); target.nodes.push(c); fillAll(c, here); continue; }
       const all = target.nodes.filter((c) => c.name === h.type && (!h.sel || wild(h.sel, value(c, "name") || "")) && (h.tags.HAS === undefined || has(c, h.tags.HAS)));
       const hits = pick(all, h.index);
       if (h.op === "!" || h.op === "-") target.nodes = target.nodes.filter((c) => !hits.includes(c));
-      else if (h.op === "@" || (h.op === "%" && hits.length)) hits.forEach((c) => apply(c, p, mods));
-      else if (h.op === "+" || h.op === "$") for (const c of hits) { const d = copy(c); apply(d, p, mods); target.nodes.push(d); }
-      else if (h.op === "%" || (h.op === "&" && !hits.length)) { const d = { name: h.type, vals: h.sel ? [["name", h.sel]] : [], nodes: [] }; apply(d, p, mods); target.nodes.push(d); }
+      else if (h.op === "@" || (h.op === "%" && hits.length)) hits.forEach((c) => apply(c, p, mods, here));
+      else if (h.op === "+" || h.op === "$") for (const c of hits) { const d = copy(c); target.nodes.push(d); apply(d, p, mods, here); }
+      else if (h.op === "%" || (h.op === "&" && !hits.length)) { const d = { name: h.type, vals: h.sel ? [["name", h.sel]] : [], nodes: [] }; target.nodes.push(d); apply(d, p, mods, here); }
     }
   };
     // Runs all patches over all config nodes, in ModuleManager's order.
@@ -96,7 +119,7 @@ const MM = (() => {
         if (skip(t.node, p)) continue;
         hit = true; changed.add(t.file);
         if (h.op === "!" || h.op === "-") { t.file.nodes = t.file.nodes.filter((n) => n !== t.node); byType.set(h.type, byType.get(h.type).filter((x) => x !== t)); }
-        else if (h.op === "+" || h.op === "$") { const c = copy(t.node); apply(c, p, mods); t.file.nodes.push(c); add(t.file, c); }
+        else if (h.op === "+" || h.op === "$") { const c = copy(t.node); c.fresh = true; apply(c, p, mods); t.file.nodes.push(c); add(t.file, c); }
         else { apply(t.node, p, mods); t.node.patched = true; }
       }
       if (hit) applied++;
